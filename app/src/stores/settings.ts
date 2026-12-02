@@ -1,8 +1,16 @@
-import type { DeviceProbe, ModelStatus, Settings } from '../types'
+import type {
+  DeviceProbe,
+  EngineStatus,
+  GenParamsMap,
+  ModelKind,
+  ModelStatus,
+  Settings,
+} from '../types'
 import {
   apiCancelDownload,
   apiDeleteModel,
   apiDownloadModel,
+  apiGetEngineStatus,
   apiGetSettings,
   apiImportLocalModel,
   apiListModelStatus,
@@ -26,11 +34,16 @@ interface DownloadState {
 
 interface SettingsStore {
   settings: Settings | null
+  /** schema + kind of the active engine (drives the workspace params panel) */
+  engineStatus: EngineStatus | null
   modelStatuses: ModelStatus[]
   devices: DeviceProbe | null
   download: DownloadState | null
   load: () => Promise<void>
   save: (s: Settings) => Promise<void>
+  /** Replace the stored values of one Model Kind; kept in memory at once and
+   *  written to the settings file a moment later (slider drags coalesce). */
+  setGenParams: (kind: ModelKind, values: GenParamsMap) => void
   /** switch the active engine (applies on next generation) */
   activate: (model: string) => Promise<void>
   importLocal: (model: string) => Promise<void>
@@ -41,30 +54,47 @@ interface SettingsStore {
   activeStatus: () => ModelStatus | null
 }
 
+let genParamsTimer: ReturnType<typeof setTimeout> | undefined
+
 export const useSettings = create<SettingsStore>((set, get) => ({
   settings: null,
+  engineStatus: null,
   modelStatuses: [],
   devices: null,
   download: null,
 
   load: async () => {
-    const [settings, modelStatuses, devices] = await Promise.all([
+    const [settings, engineStatus, modelStatuses, devices] = await Promise.all([
       apiGetSettings(),
+      apiGetEngineStatus(),
       apiListModelStatus(),
       apiProbeDevices(),
     ])
     // legacy value from earlier builds
     if (settings.language === 'zh-CN') settings.language = 'zh'
     applyLanguage(settings.language)
-    set({ settings, modelStatuses, devices })
+    set({ settings, engineStatus, modelStatuses, devices })
   },
 
   save: async (s) => {
     await apiSetSettings(s)
     if (s.language !== get().settings?.language) applyLanguage(s.language)
     set({ settings: s })
-    const modelStatuses = await apiListModelStatus()
-    set({ modelStatuses })
+    const [engineStatus, modelStatuses] = await Promise.all([apiGetEngineStatus(), apiListModelStatus()])
+    set({ engineStatus, modelStatuses })
+  },
+
+  setGenParams: (kind, values) => {
+    const s = get().settings
+    if (!s) return
+    const next = { ...s, genParams: { ...s.genParams, [kind]: values } }
+    set({ settings: next })
+    clearTimeout(genParamsTimer)
+    // persist whatever is current by then (a `save` in between wins)
+    genParamsTimer = setTimeout(() => {
+      const s = get().settings
+      if (s) apiSetSettings(s).catch((e) => toast.error(String(e)))
+    }, 300)
   },
 
   activate: async (model) => {

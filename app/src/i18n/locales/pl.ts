@@ -105,6 +105,14 @@ const pl: Schema = {
     chunkThresh: 'Próg dzielenia',
     chunkThreshHint: 'Dzielenie włącza się powyżej tego szacowanego czasu trwania; domyślnie 30s',
     reset: 'Przywróć domyślne',
+    // Higgs TTS 3 panel
+    length: 'Długość wyjścia',
+    temperature: 'Temperatura',
+    temperatureHint: 'Losowość próbkowania — niższa jest stabilniejsza; domyślnie 0.8',
+    topK: 'Top-K',
+    topKHint: 'Próbkuj tylko spośród K najbardziej prawdopodobnych tokenów na krok; domyślnie 50',
+    maxNewTokens: 'Maks. tokenów',
+    maxNewTokensHint: 'Limit generowania (25 tokenów = 1 s dźwięku); domyślnie 1024',
   },
   design: {
     any: 'Dowolny',
@@ -157,6 +165,8 @@ const pl: Schema = {
     noSampleHint: 'Wbudowany głos nie ma próbki referencyjnej',
     samplePlayFail: 'Odtwarzanie próbki nie powiodło się: {{msg}}',
     none: 'Nie wybrano głosu',
+    noVoice: 'Bez sklonowanego głosu',
+    noVoiceMeta: 'Użyj domyślnego głosu modelu',
     unknownVoice: 'Nieznany głos',
     preset: 'Wbudowany',
     cloneTag: 'Klon',

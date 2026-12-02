@@ -22,3 +22,7 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Playwright (browser dev mode e2e): traces, failure screenshots/videos, HTML report
+test-results
+playwright-report

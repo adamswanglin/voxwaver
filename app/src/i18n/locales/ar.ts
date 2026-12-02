@@ -105,6 +105,14 @@ const ar: Schema = {
     chunkThresh: 'حد التقسيم',
     chunkThreshHint: 'يُفعَّل التقسيم عند تجاوز المدة المقدَّرة هذه القيمة؛ الافتراضي 30s',
     reset: 'استعادة الافتراضات',
+    // Higgs TTS 3 panel
+    length: 'طول المخرجات',
+    temperature: 'الحرارة',
+    temperatureHint: 'درجة عشوائية أخذ العينات، القيمة الأقل أكثر ثباتًا؛ الافتراضي 0.8',
+    topK: 'Top-K',
+    topKHint: 'أخذ العينات من بين أعلى K رموز احتمالًا في كل خطوة؛ الافتراضي 50',
+    maxNewTokens: 'أقصى عدد للرموز',
+    maxNewTokensHint: 'الحد الأقصى للتوليد (25 رمزًا = ثانية واحدة صوتية)؛ الافتراضي 1024',
   },
   design: {
     any: 'أي',
@@ -157,6 +165,8 @@ const ar: Schema = {
     noSampleHint: 'الأصوات الجاهزة لا تحتوي على عينة مرجعية',
     samplePlayFail: 'فشل تشغيل العينة: {{msg}}',
     none: 'لم يتم اختيار صوت',
+    noVoice: 'بدون صوت مستنسخ',
+    noVoiceMeta: 'استخدم الصوت الافتراضي للنموذج',
     unknownVoice: 'صوت غير معروف',
     preset: 'جاهز',
     cloneTag: 'مستنسخ',

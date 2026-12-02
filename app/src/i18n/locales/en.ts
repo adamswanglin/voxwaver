@@ -105,6 +105,14 @@ const en: Schema = {
     chunkThresh: 'Chunk threshold',
     chunkThreshHint: 'Chunking kicks in above this estimated duration; default 30s',
     reset: 'Reset to defaults',
+    // Higgs TTS 3 panel
+    length: 'Output length',
+    temperature: 'Temperature',
+    temperatureHint: 'Sampling randomness — lower is more stable; default 0.8',
+    topK: 'Top-K',
+    topKHint: 'Sample only from the K most probable tokens per step; default 50',
+    maxNewTokens: 'Max tokens',
+    maxNewTokensHint: 'Generation cap (25 tokens = 1 s of audio); default 1024',
   },
   design: {
     any: 'Any',
@@ -159,6 +167,8 @@ const en: Schema = {
     noSampleHint: 'Preset voice has no reference sample',
     samplePlayFail: 'Sample playback failed: {{msg}}',
     none: 'No voice selected',
+    noVoice: 'No cloned voice',
+    noVoiceMeta: "Use the model's default voice",
     unknownVoice: 'Unknown voice',
     preset: 'Preset',
     cloneTag: 'Cloned',

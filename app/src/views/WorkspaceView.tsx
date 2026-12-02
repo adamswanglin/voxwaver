@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { Fragment, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from '../stores/toast'
 import {
@@ -9,11 +9,12 @@ import {
 import { Slider } from '../components/common/Slider'
 import { VoiceAvatar } from '../components/common/VoiceAvatar'
 import { LangCombobox } from '../components/common/LangCombobox'
+import { buildControls, formatValue, normalizeValues, toRequestParams, type ParamValue } from '../lib/params'
 import { useGeneration } from '../stores/generation'
 import { useSettings } from '../stores/settings'
 import { useView } from '../stores/view'
 import { useVoices } from '../stores/voices'
-import type { GenOverrides, VoiceView } from '../types'
+import type { ParamSpec, VoiceView } from '../types'
 
 /** "No constraint" sentinel for the design dropdowns (session state only). */
 const ANY = '__any__'
@@ -84,25 +85,6 @@ const DESIGN_CATEGORIES: { key: string; options: { id: string; value: string }[]
   },
 ]
 
-/** Advanced generation settings — defaults mirror the official
- * OmniVoiceGenerationConfig. */
-const ADV_DEFAULTS = {
-  speed: 1,
-  duration: 0,
-  denoise: true,
-  numStep: 32,
-  guidanceScale: 2,
-  tShift: 0.1,
-  positionTemperature: 5,
-  classTemperature: 0,
-  layerPenaltyFactor: 5,
-  postprocessOutput: true,
-  padDuration: 0.1,
-  fadeDuration: 0.1,
-  audioChunkDuration: 15,
-  audioChunkThreshold: 30,
-}
-
 function ToggleRow({
   label,
   hint,
@@ -137,16 +119,74 @@ function ToggleRow({
   )
 }
 
+/** One schema-driven control: a switch for bool, a free numeric input for the
+ *  `number` widget, a slider for every other numeric parameter. */
+function ParamControl({
+  spec,
+  value,
+  onChange,
+  disabled,
+}: {
+  spec: ParamSpec
+  value: ParamValue
+  onChange: (v: ParamValue) => void
+  disabled?: boolean
+}) {
+  const { t } = useTranslation()
+  const label = t(spec.label)
+  const hint = t(spec.hint)
+  if (spec.type === 'bool') {
+    return <ToggleRow label={label} hint={hint} value={value === true} onChange={onChange} disabled={disabled} />
+  }
+  if (spec.widget === 'number') {
+    return (
+      <div className="advanced-field">
+        <label className="form-label" htmlFor={`adv-${spec.id}`}>
+          {label}
+        </label>
+        <input
+          id={`adv-${spec.id}`}
+          className="form-input"
+          type="number"
+          min={spec.min}
+          max={spec.max}
+          step={spec.step}
+          placeholder={t('common.auto')}
+          value={typeof value === 'number' ? value : ''}
+          disabled={disabled}
+          onChange={(e) => {
+            const v = Number(e.target.value)
+            onChange(e.target.value === '' || !Number.isFinite(v) || v <= spec.min
+              ? null
+              : Math.min(spec.max, v))
+          }}
+        />
+        {hint && <div className="slider-hint">{hint}</div>}
+      </div>
+    )
+  }
+  return (
+    <Slider
+      label={label}
+      value={value as number}
+      min={spec.min}
+      max={spec.max}
+      step={spec.step}
+      format={(v) => formatValue(spec, v)}
+      onChange={onChange}
+      disabled={disabled}
+      hint={hint}
+    />
+  )
+}
+
 export function WorkspaceView() {
   const { t } = useTranslation()
   const [text, setText] = useState('')
   const [advOpen, setAdvOpen] = useState(false)
-  const [adv, setAdv] = useState(ADV_DEFAULTS)
   const [design, setDesign] = useState<Record<string, string>>({})
   const [dropdownOpen, setDropdownOpen] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
-
-  const patchAdv = (p: Partial<typeof ADV_DEFAULTS>) => setAdv((a) => ({ ...a, ...p }))
 
   const running = useGeneration((s) => s.running)
   const cancelling = useGeneration((s) => s.cancelling)
@@ -166,15 +206,33 @@ export function WorkspaceView() {
   // sampling params live in 设置-模型设置 now
   const settings = useSettings((s) => s.settings)
   const saveSettings = useSettings((s) => s.save)
+  const engineStatus = useSettings((s) => s.engineStatus)
+  const setGenParams = useSettings((s) => s.setGenParams)
   const setView = useView((s) => s.setView)
   const setSettingsOpen = useView((s) => s.setSettingsOpen)
+
+  // advanced panel = the active engine's schema; values are kept per Model Kind
+  const kind = engineStatus?.kind
+  const schema = engineStatus?.params ?? []
+  const genParams = (kind && settings?.genParams[kind]) || {}
+  const sections = buildControls(schema, genParams)
+  const patchGenParams = (id: string, v: ParamValue) => {
+    if (kind) setGenParams(kind, { ...genParams, [id]: v })
+  }
+  const values = normalizeValues(schema, genParams)
+  const numParam = (id: string) => {
+    const v = values[id]
+    return typeof v === 'number' ? v : undefined
+  }
 
   const voice = voices.find((v) => v.id === currentId)
   const charCount = text.trim().length
   // 中文 TTS 经验值 ~4.5 字/秒；speed > 1 产出更短的音频；固定时长优先
-  const estSeconds = adv.duration > 0
-    ? Math.ceil(adv.duration)
-    : Math.ceil(charCount / 4.5 / adv.speed)
+  const fixedDuration = numParam('duration')
+  const speed = numParam('speed') ?? 1
+  const estSeconds = fixedDuration && fixedDuration > 0
+    ? Math.ceil(fixedDuration)
+    : Math.ceil(charCount / 4.5 / speed)
 
   const onImportTxt = (f: File | undefined) => {
     if (!f) return
@@ -197,33 +255,19 @@ export function WorkspaceView() {
       return
     }
     setDropdownOpen(false)
-    const attrs = DESIGN_CATEGORIES.map((c) => {
-      const o = c.options.find((o) => o.id === design[c.key])
-      return o?.value
-    }).filter(Boolean) as string[]
-    // 0 / false 等“默认值”字段直接传引擎默认，避免无意义覆盖
-    const overrides: GenOverrides = {
-      speed: adv.speed,
-      duration: adv.duration > 0 ? adv.duration : null,
-      denoise: adv.denoise,
-      numStep: adv.numStep,
-      guidanceScale: adv.guidanceScale,
-      tShift: adv.tShift,
-      positionTemperature: adv.positionTemperature,
-      classTemperature: adv.classTemperature,
-      layerPenaltyFactor: adv.layerPenaltyFactor,
-      postprocessOutput: adv.postprocessOutput,
-      padDuration: adv.padDuration,
-      fadeDuration: adv.fadeDuration,
-      audioChunkDuration: adv.audioChunkDuration,
-      audioChunkThreshold: adv.audioChunkThreshold,
-    }
+    // only OmniVoice takes a style instruct; Higgs clones the voice alone
+    const attrs = kind === 'omniVoice'
+      ? DESIGN_CATEGORIES.map((c) => {
+          const o = c.options.find((o) => o.id === design[c.key])
+          return o?.value
+        }).filter(Boolean) as string[]
+      : []
     run({
       text,
       voiceId: voice?.id ?? null,
       instruct: attrs.length ? attrs.join('，') : null,
       seed: settings?.seed ?? 0,
-      overrides,
+      params: toRequestParams(schema, genParams),
     })
   }
 
@@ -323,14 +367,36 @@ export function WorkspaceView() {
           </button>
           {dropdownOpen && (
             <div className="voice-dropdown">
+              {/* explicit way back to no voice: a picked voice stays picked otherwise */}
+              <button
+                className={`voice-option ${currentId === null ? 'selected' : ''}`}
+                onClick={() => {
+                  setCurrent(null)
+                  setDropdownOpen(false)
+                }}
+              >
+                <span className="voice-avatar">
+                  <VoiceAvatar name={t('voices.noVoice')} icon={null} size={32} />
+                </span>
+                <span className="voice-info">
+                  <span
+                    className="voice-name"
+                    style={currentId === null ? undefined : { color: 'var(--text-secondary)' }}
+                  >
+                    {t('voices.noVoice')}
+                  </span>
+                  <span className="voice-meta" style={{ display: 'block' }}>
+                    {t('voices.noVoiceMeta')}
+                  </span>
+                </span>
+              </button>
               {voices.map((v) => (
                 <VoiceOption
                   key={v.id}
                   v={v}
                   selected={v.id === currentId}
                   onPick={() => {
-                    // clicking the selected voice again clears the selection
-                    setCurrent(v.id === currentId ? null : v.id)
+                    setCurrent(v.id)
                     setDropdownOpen(false)
                   }}
                 />
@@ -352,36 +418,38 @@ export function WorkspaceView() {
           )}
         </div>
 
-        {/* ---- 声音设计（instruct 说话人属性） ---- */}
-        <div className="param-card">
-          <div className="param-card-title">{t('workspace.designTitle')}</div>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-            {DESIGN_CATEGORIES.map((c) => (
-              <label key={c.key} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                <span style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>{t(`design.${c.key}`)}</span>
-                <select
-                  className="form-input form-select"
-                  style={{ width: '100%', fontSize: 12, padding: '8px 10px' }}
-                  aria-label={t(`design.${c.key}`)}
-                  value={design[c.key] ?? ANY}
-                  disabled={running}
-                  onChange={(e) =>
-                    setDesign((d) => ({ ...d, [c.key]: e.target.value }))
-                  }
-                >
-                  {[ANY, ...c.options.map((o) => o.id)].map((id) => (
-                    <option key={id} value={id}>
-                      {id === ANY ? t('design.any') : t(`design.${c.key}Opt.${id}`)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            ))}
+        {/* ---- 声音设计（instruct 说话人属性；仅 OmniVoice 支持） ---- */}
+        {kind === 'omniVoice' && (
+          <div className="param-card">
+            <div className="param-card-title">{t('workspace.designTitle')}</div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+              {DESIGN_CATEGORIES.map((c) => (
+                <label key={c.key} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <span style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>{t(`design.${c.key}`)}</span>
+                  <select
+                    className="form-input form-select"
+                    style={{ width: '100%', fontSize: 12, padding: '8px 10px' }}
+                    aria-label={t(`design.${c.key}`)}
+                    value={design[c.key] ?? ANY}
+                    disabled={running}
+                    onChange={(e) =>
+                      setDesign((d) => ({ ...d, [c.key]: e.target.value }))
+                    }
+                  >
+                    {[ANY, ...c.options.map((o) => o.id)].map((id) => (
+                      <option key={id} value={id}>
+                        {id === ANY ? t('design.any') : t(`design.${c.key}Opt.${id}`)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ))}
+            </div>
+            <div className="slider-hint" style={{ marginTop: 8 }}>
+              {t('workspace.designHint')}
+            </div>
           </div>
-          <div className="slider-hint" style={{ marginTop: 8 }}>
-            {t('workspace.designHint')}
-          </div>
-        </div>
+        )}
 
         {/* ---- 其他设置（默认折叠） ---- */}
         <div className={`param-card advanced-card ${advOpen ? 'open' : ''}`}>
@@ -400,201 +468,45 @@ export function WorkspaceView() {
 
           {advOpen && (
             <div className="advanced-body">
-              {/* -- 输出语言 -- */}
-              <div className="advanced-field">
-                <label className="form-label" htmlFor="adv-output-lang">
-                  {t('workspace.outputLanguage')}
-                </label>
-                <LangCombobox
-                  id="adv-output-lang"
-                  value={settings?.outputLanguage ?? ''}
-                  disabled={running}
-                  autoLabel={t('workspace.outputLangAuto')}
-                  placeholder={t('workspace.outputLangPlaceholder')}
-                  onChange={(v) => {
-                    if (settings) void saveSettings({ ...settings, outputLanguage: v })
-                  }}
-                />
-                <div className="slider-hint">{t('workspace.outputLangHint')}</div>
-              </div>
+              {/* -- 输出语言（语言标签仅 OmniVoice 支持） -- */}
+              {kind === 'omniVoice' && (
+                <div className="advanced-field">
+                  <label className="form-label" htmlFor="adv-output-lang">
+                    {t('workspace.outputLanguage')}
+                  </label>
+                  <LangCombobox
+                    id="adv-output-lang"
+                    value={settings?.outputLanguage ?? ''}
+                    disabled={running}
+                    autoLabel={t('workspace.outputLangAuto')}
+                    placeholder={t('workspace.outputLangPlaceholder')}
+                    onChange={(v) => {
+                      if (settings) void saveSettings({ ...settings, outputLanguage: v })
+                    }}
+                  />
+                  <div className="slider-hint">{t('workspace.outputLangHint')}</div>
+                </div>
+              )}
 
-              {/* -- 时长与速度 -- */}
-              <div className="advanced-section">{t('workspace.secSpeed')}</div>
-              <Slider
-                label={t('workspace.speed')}
-                value={adv.speed}
-                min={0.5}
-                max={2}
-                step={0.05}
-                format={(v) => `${v.toFixed(2)}×`}
-                onChange={(v) => patchAdv({ speed: v })}
-                disabled={running}
-                hint={t('workspace.speedHint')}
-              />
-              <div className="advanced-field">
-                <label className="form-label" htmlFor="adv-duration">
-                  {t('workspace.fixedDuration')}
-                </label>
-                <input
-                  id="adv-duration"
-                  className="form-input"
-                  type="number"
-                  min={0}
-                  max={300}
-                  step={0.5}
-                  placeholder={t('common.auto')}
-                  value={adv.duration > 0 ? adv.duration : ''}
-                  disabled={running}
-                  onChange={(e) => {
-                    const v = Number(e.target.value)
-                    patchAdv({
-                      duration: Number.isFinite(v) && v > 0 ? Math.min(v, 300) : 0,
-                    })
-                  }}
-                />
-                <div className="slider-hint">{t('workspace.fixedDurationHint')}</div>
-              </div>
-
-              {/* -- 解码 -- */}
-              <div className="advanced-section">{t('workspace.decoding')}</div>
-              <Slider
-                label={t('workspace.numStep')}
-                value={adv.numStep}
-                min={4}
-                max={64}
-                step={1}
-                format={(v) => String(v)}
-                onChange={(v) => patchAdv({ numStep: v })}
-                disabled={running}
-                hint={t('workspace.numStepHint')}
-              />
-              <Slider
-                label={t('workspace.guidance')}
-                value={adv.guidanceScale}
-                min={0}
-                max={5}
-                step={0.1}
-                format={(v) => v.toFixed(1)}
-                onChange={(v) => patchAdv({ guidanceScale: v })}
-                disabled={running}
-                hint={t('workspace.guidanceHint')}
-              />
-              <Slider
-                label={t('workspace.tShift')}
-                value={adv.tShift}
-                min={0.02}
-                max={0.5}
-                step={0.01}
-                format={(v) => v.toFixed(2)}
-                onChange={(v) => patchAdv({ tShift: v })}
-                disabled={running}
-                hint={t('workspace.tShiftHint')}
-              />
-
-              {/* -- 采样 -- */}
-              <div className="advanced-section">{t('workspace.sampling')}</div>
-              <Slider
-                label={t('workspace.positionTemp')}
-                value={adv.positionTemperature}
-                min={0}
-                max={10}
-                step={0.5}
-                format={(v) => v.toFixed(1)}
-                onChange={(v) => patchAdv({ positionTemperature: v })}
-                disabled={running}
-                hint={t('workspace.positionTempHint')}
-              />
-              <Slider
-                label={t('workspace.classTemp')}
-                value={adv.classTemperature}
-                min={0}
-                max={2}
-                step={0.05}
-                format={(v) => v.toFixed(2)}
-                onChange={(v) => patchAdv({ classTemperature: v })}
-                disabled={running}
-                hint={t('workspace.classTempHint')}
-              />
-              <Slider
-                label={t('workspace.layerPenalty')}
-                value={adv.layerPenaltyFactor}
-                min={0}
-                max={10}
-                step={0.5}
-                format={(v) => v.toFixed(1)}
-                onChange={(v) => patchAdv({ layerPenaltyFactor: v })}
-                disabled={running}
-                hint={t('workspace.layerPenaltyHint')}
-              />
-
-              {/* -- 输出处理 -- */}
-              <div className="advanced-section">{t('workspace.outputProc')}</div>
-              <ToggleRow
-                label={t('workspace.denoise')}
-                hint={t('workspace.denoiseHint')}
-                value={adv.denoise}
-                onChange={(v) => patchAdv({ denoise: v })}
-                disabled={running}
-              />
-              <ToggleRow
-                label={t('workspace.postprocess')}
-                hint={t('workspace.postprocessHint')}
-                value={adv.postprocessOutput}
-                onChange={(v) => patchAdv({ postprocessOutput: v })}
-                disabled={running}
-              />
-              <Slider
-                label={t('workspace.pad')}
-                value={adv.padDuration}
-                min={0}
-                max={0.5}
-                step={0.01}
-                format={(v) => `${v.toFixed(2)}s`}
-                onChange={(v) => patchAdv({ padDuration: v })}
-                disabled={running}
-                hint={t('workspace.padHint')}
-              />
-              <Slider
-                label={t('workspace.fade')}
-                value={adv.fadeDuration}
-                min={0}
-                max={0.5}
-                step={0.01}
-                format={(v) => `${v.toFixed(2)}s`}
-                onChange={(v) => patchAdv({ fadeDuration: v })}
-                disabled={running}
-                hint={t('workspace.fadeHint')}
-              />
-
-              {/* -- 长文本分块 -- */}
-              <div className="advanced-section">{t('workspace.chunking')}</div>
-              <Slider
-                label={t('workspace.chunkDur')}
-                value={adv.audioChunkDuration}
-                min={5}
-                max={30}
-                step={1}
-                format={(v) => `${v}s`}
-                onChange={(v) => patchAdv({ audioChunkDuration: v })}
-                disabled={running}
-                hint={t('workspace.chunkDurHint')}
-              />
-              <Slider
-                label={t('workspace.chunkThresh')}
-                value={adv.audioChunkThreshold}
-                min={10}
-                max={60}
-                step={5}
-                format={(v) => `${v}s`}
-                onChange={(v) => patchAdv({ audioChunkThreshold: v })}
-                disabled={running}
-                hint={t('workspace.chunkThreshHint')}
-              />
+              {sections.map((sec) => (
+                <Fragment key={sec.key}>
+                  <div className="advanced-section">{t(sec.key)}</div>
+                  {sec.controls.map(({ spec, value }) => (
+                    <ParamControl
+                      key={spec.id}
+                      spec={spec}
+                      value={value}
+                      disabled={running}
+                      onChange={(v) => patchGenParams(spec.id, v)}
+                    />
+                  ))}
+                </Fragment>
+              ))}
 
               <button
                 className="btn-secondary advanced-reset"
                 disabled={running}
-                onClick={() => setAdv(ADV_DEFAULTS)}
+                onClick={() => kind && setGenParams(kind, {})}
               >
                 {t('workspace.reset')}
               </button>

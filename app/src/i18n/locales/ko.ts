@@ -105,6 +105,14 @@ const ko: Schema = {
     chunkThresh: '청크 임계값',
     chunkThreshHint: '추정 길이가 이 값을 초과하면 분할이 활성화됩니다; 기본값 30s',
     reset: '기본값으로 되돌리기',
+    // Higgs TTS 3 panel
+    length: '출력 길이',
+    temperature: '온도',
+    temperatureHint: '샘플링 무작위성 — 낮을수록 안정적; 기본값 0.8',
+    topK: 'Top-K',
+    topKHint: '매 단계 확률이 높은 상위 K개 토큰에서만 샘플링; 기본값 50',
+    maxNewTokens: '최대 토큰 수',
+    maxNewTokensHint: '생성 상한 (25 토큰 = 1초 오디오); 기본값 1024',
   },
   design: {
     any: '무관',
@@ -157,6 +165,8 @@ const ko: Schema = {
     noSampleHint: '프리셋 음성에는 참고 샘플이 없습니다',
     samplePlayFail: '샘플 재생 실패: {{msg}}',
     none: '선택된 음색 없음',
+    noVoice: '클론 음성 사용 안 함',
+    noVoiceMeta: '모델 기본 음성 사용',
     unknownVoice: '알 수 없는 목소리',
     preset: '프리셋',
     cloneTag: '클로닝',

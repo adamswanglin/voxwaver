@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex, RwLock};
 use tts_common::CancelFlag;
 
 use crate::engine::Engine;
-use crate::models::{self, ModelKind};
 use crate::store::Settings;
 
 pub struct AppState {
@@ -70,8 +69,9 @@ impl Dirs {
     pub fn history_path(&self, id: &str) -> PathBuf {
         self.history_dir().join(format!("{id}.json"))
     }
-    pub fn model_download_dir(&self, kind: ModelKind) -> PathBuf {
-        self.root.join("models").join(models::download_dir_name(kind))
+    /// Where a downloaded copy of `model_id` (a Model Spec id) lives.
+    pub fn model_download_dir(&self, model_id: &str) -> PathBuf {
+        self.root.join("models").join(model_id)
     }
     /// Uploaded/recorded samples converted to WAV by the frontend.
     pub fn samples_dir(&self) -> PathBuf {

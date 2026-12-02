@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/omnivoice", "crates/tts-common", "app/src-tauri"]
+members = ["crates/omnivoice", "crates/tts-common", "crates/higgs-tts", "app/src-tauri"]
 resolver = "2"
 
 [profile.release]

@@ -231,7 +231,7 @@ function ModelCard({
             )}
           </div>
           <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 2 }}>
-            {t('settings.modelMeta')}
+            {status.kind === 'omniVoice' ? t('settings.modelMeta') : status.description}
           </div>
         </div>
         {status.active ? (

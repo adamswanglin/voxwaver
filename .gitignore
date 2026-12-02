@@ -9,6 +9,14 @@
 *.safetensors
 *.ckpt
 *.bin
+*.gguf
+
+# Higgs TTS 3 encoder-parity fixtures (oracle clip + code dump) are tracked on purpose
+!crates/higgs-tts/tests/fixtures/*.wav
+!crates/higgs-tts/tests/fixtures/*.bin
+
+# Local scratch (specs, tickets, oracle notes)
+.scratch/
 
 # Python (scripts/)
 __pycache__/

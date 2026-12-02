@@ -105,6 +105,14 @@ const it: Schema = {
     chunkThresh: 'Soglia di segmentazione',
     chunkThreshHint: 'La segmentazione si attiva oltre questa durata stimata; predefinito 30s',
     reset: 'Ripristina valori predefiniti',
+    // Higgs TTS 3 panel
+    length: 'Lunghezza output',
+    temperature: 'Temperatura',
+    temperatureHint: 'Casualità del campionamento — più bassa = più stabile; predefinito 0.8',
+    topK: 'Top-K',
+    topKHint: 'Campiona solo tra i K token più probabili a ogni passo; predefinito 50',
+    maxNewTokens: 'Token massimi',
+    maxNewTokensHint: 'Limite di generazione (25 token = 1 s di audio); predefinito 1024',
   },
   design: {
     any: 'Indifferente',
@@ -157,6 +165,8 @@ const it: Schema = {
     noSampleHint: 'La voce predefinita non ha un campione di riferimento',
     samplePlayFail: 'Riproduzione del campione non riuscita: {{msg}}',
     none: 'Nessuna voce selezionata',
+    noVoice: 'Nessuna voce clonata',
+    noVoiceMeta: 'Usa la voce predefinita del modello',
     unknownVoice: 'Voce sconosciuta',
     preset: 'Predefinita',
     cloneTag: 'Clonata',

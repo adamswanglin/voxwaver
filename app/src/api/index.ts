@@ -8,7 +8,17 @@ import type {
   StorageStats,
   VoiceView,
 } from '../types'
-import { invoke } from '@tauri-apps/api/core'
+import { invoke as tauriInvoke } from '@tauri-apps/api/core'
+import { mockInvoke, type Command } from './mock'
+import { isTauriRuntime } from './runtime'
+
+/** The one transport switch (ADR 0002): inside the Tauri webview every command
+ *  goes to the Rust backend; in a plain browser (`pnpm dev`, Playwright) the
+ *  same calls go to the mock transport with fixtures. Nothing above this
+ *  line knows which one answered. */
+function invoke<T>(cmd: Command, args?: Record<string, unknown>): Promise<T> {
+  return isTauriRuntime() ? tauriInvoke<T>(cmd, args) : mockInvoke<T>(cmd, args)
+}
 
 // ---- tts ----
 export const apiGenerate = (req: GenerateReq) =>

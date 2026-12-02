@@ -6,18 +6,13 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use tts_common::wavio;
 
-use crate::cmd::tts::{now_ms, ref_cache_file, voice_name, ChannelSink, Fwd, RefFile};
+use crate::cmd::tts::{
+    now_ms, read_transcript, ref_cache_file_for, voice_name, ChannelSink, Fwd, RefFile,
+};
+use crate::engine::EncodedRef;
+use crate::models::ModelKind;
 use crate::state::{AppCtx, AppState};
 use crate::store::{self, Voice};
-
-/// Transcript lives inside the code cache; legacy voices (pre-OmniVoice
-/// builds) kept it in `ref.json`, so read that as a fallback.
-fn read_transcript(dir: &std::path::Path) -> Option<String> {
-    ["ref.omni.json", "ref.json"]
-        .iter()
-        .find_map(|f| store::read_json::<RefFile>(&dir.join(f)).ok())
-        .map(|rf| rf.transcript)
-}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -98,9 +93,9 @@ pub struct CreateVoiceReq {
     pub transcript: String,
 }
 
-/// Encode `sample` as reference codes and persist codes + transcript +
-/// audition copy into `dir`, streaming encoder logs to the UI. Returns the
-/// sample duration in seconds.
+/// Encode `sample` as reference codes for the active engine's Kind and
+/// persist codes + transcript + audition copy into `dir`, streaming encoder
+/// logs to the UI. Returns the sample duration in seconds.
 fn encode_ref_into(
     app: &AppHandle,
     dir: &std::path::Path,
@@ -121,29 +116,31 @@ fn encode_ref_into(
         let state: State<'_, AppState> = app.state();
         // engine must exist (it encodes the reference)
         crate::cmd::tts::ensure_engine(&state, &sink)?;
-        let (codes, _) = {
+        let (encoded, rate, kind) = {
             let mut eng = state.engine.lock().unwrap();
             let eng = eng.as_mut().expect("engine ensured above");
-            eng.encode_reference(sample, &sink)?
+            (eng.encode_reference(sample, &sink)?, eng.sample_rate(), eng.kind())
         };
+        let EncodedRef { codes, rms } = encoded;
         std::fs::create_dir_all(dir)?;
-        // keep a 24k pcm16 copy of the reference for auditioning (also the
-        // lazy-encoding source when the cache is missing)
-        let rate = omnivoice::config::SAMPLE_RATE;
+        // keep a copy of the reference at the engine's rate for auditioning
+        // (also the lazy-encoding source when the cache is missing)
         let (samples, sr) = wavio::read_wav_mono(sample)?;
         let samples = wavio::resample(&samples, sr, rate);
         wavio::write_wav(&dir.join("ref.wav"), &samples, rate, true)?;
-        let rms = (samples.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>()
-            / samples.len().max(1) as f64)
-            .sqrt();
         store::write_json(
-            &dir.join(ref_cache_file()),
+            &dir.join(ref_cache_file_for(kind)),
             &RefFile {
                 transcript: transcript.to_string(),
                 codes,
                 rms: Some(rms),
             },
         )?;
+        // the other Kinds' caches still describe the previous sample: drop
+        // them so they are re-encoded from the new ref.wav on first use
+        for other in ModelKind::ALL.into_iter().filter(|k| *k != kind) {
+            let _ = std::fs::remove_file(dir.join(ref_cache_file_for(other)));
+        }
         Ok(samples.len() as f64 / rate as f64)
     })();
     // dropping `tx` closed the channel; drain remaining events
@@ -244,9 +241,9 @@ pub async fn update_voice(
             voice.sample_seconds =
                 encode_ref_into(&app_blk, &dir, sample, req.transcript.trim())?;
         } else {
-            // transcript may still have been edited: rewrite it into the
-            // code cache (and the legacy file, when present)
-            for f in ["ref.omni.json", "ref.json"] {
+            // transcript may still have been edited: rewrite it into every
+            // code cache present (and the legacy file)
+            for f in ModelKind::ALL.iter().map(|k| ref_cache_file_for(*k)).chain(["ref.json"]) {
                 let path = dir.join(f);
                 if let Ok(mut rf) = store::read_json::<RefFile>(&path) {
                     rf.transcript = req.transcript.trim().to_string();
@@ -296,7 +293,8 @@ pub fn save_recorded_sample(
     let dir = ctx.dirs().samples_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("{}.wav", uuid::Uuid::new_v4()));
-    let rate = omnivoice::config::SAMPLE_RATE;
+    let state: State<'_, AppState> = app.state();
+    let rate = crate::engine::sample_rate_of(state.settings.read().unwrap().kind());
     let samples = wavio::resample(&samples, sample_rate, rate);
     wavio::write_wav(&path, &samples, rate, true).map_err(|e| e.to_string())?;
     Ok(path.to_string_lossy().into_owned())

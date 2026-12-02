@@ -1,5 +1,4 @@
-import { convertFileSrc } from '@tauri-apps/api/core'
-import { mediaObjectUrl, setActivePlaybackSrc } from '../lib/media'
+import { mediaObjectUrl, mediaSrc, setActivePlaybackSrc } from '../lib/media'
 import type { HistoryEntry } from '../types'
 import i18n from '../i18n'
 import { create } from 'zustand'
@@ -50,9 +49,9 @@ function ensureAudio(): HTMLAudioElement {
 }
 
 export function playerSrc(entry: HistoryEntry): string {
-  // Fetch-friendly media:// URL (waveform decoding). NOT for the <audio>
-  // element directly — see lib/media.ts.
-  return convertFileSrc(entry.wavAbs, 'media')
+  // Fetch-friendly media:// URL (waveform decoding); blob direct link in
+  // browser dev mode. NOT for the <audio> element directly — see lib/media.ts.
+  return mediaSrc(entry.wavAbs)
 }
 
 function reportPlayError(e: unknown) {

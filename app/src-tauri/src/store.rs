@@ -1,6 +1,7 @@
 //! JSON persistence: settings, voice index, history entries.
 //! Per-item files with tmp+rename atomic writes.
 
+use crate::engine::GenParamsMap;
 use crate::models::ModelKind;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,10 @@ pub struct Settings {
     /// Deterministic seed; reroll from the UI for a new take.
     #[serde(default = "rand_seed")]
     pub seed: u64,
+    /// Generation-parameter values per Model Kind (keyed by its serialized
+    /// name), so each engine keeps its own set across model switches.
+    #[serde(default)]
+    pub gen_params: BTreeMap<String, GenParamsMap>,
 }
 
 /// Fields that configure the resident engine; changing only sampling params
@@ -33,6 +38,8 @@ pub struct Settings {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineFingerprint {
     pub kind: ModelKind,
+    /// Distinguishes variants of one kind (e.g. quantization levels).
+    pub model_id: String,
     pub device: String,
     pub model_dir: Option<String>,
 }
@@ -41,16 +48,15 @@ impl Settings {
     pub fn kind(&self) -> ModelKind {
         crate::models::kind_from_id(&self.model).unwrap_or(ModelKind::OmniVoice)
     }
-    pub fn model_dir_of(&self, kind: ModelKind) -> Option<String> {
-        self.model_dirs
-            .get(crate::models::spec(kind).id)
-            .cloned()
+    pub fn model_dir_of(&self, model_id: &str) -> Option<String> {
+        self.model_dirs.get(model_id).cloned()
     }
     pub fn engine_fields(&self) -> EngineFingerprint {
         EngineFingerprint {
             kind: self.kind(),
+            model_id: self.model.clone(),
             device: self.device.clone(),
-            model_dir: self.model_dir_of(self.kind()),
+            model_dir: self.model_dir_of(&self.model),
         }
     }
 }
@@ -64,6 +70,7 @@ impl Default for Settings {
             language: "zh".into(),
             output_language: String::new(),
             seed: rand_seed(),
+            gen_params: BTreeMap::new(),
         }
     }
 }
@@ -118,7 +125,13 @@ pub struct HistoryEntry {
     pub wav_rel: String,
     /// epoch ms
     pub created_at: i64,
+    /// Legacy slots (temperature / top_p / repetition_penalty were never
+    /// user-settable); kept so entry files written by older builds parse.
     pub params: GenParams,
+    /// The generation parameters actually sent, keyed by the engine's schema
+    /// ids (absent in entries written before it was tracked).
+    #[serde(default)]
+    pub gen_params: GenParamsMap,
     /// absolute wav path, filled in when serving to the UI (not persisted —
     /// serialized so the frontend receives it, skipped when reading back)
     #[serde(skip_deserializing)]
@@ -141,13 +154,13 @@ pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
 
 pub fn load_settings(path: &Path) -> Settings {
     let mut s = read_json::<Settings>(path).unwrap_or_default();
-    // Settings from pre-OmniVoice builds may name a removed engine; fall
-    // back to the only one left.
-    if crate::models::kind_from_id(&s.model).is_none() {
+    // Settings may name a model this build doesn't know; fall back to the
+    // default one.
+    if crate::models::spec_by_id(&s.model).is_none() {
         s.model = default_model();
     }
     // Drop dirs referencing unknown model ids.
-    s.model_dirs.retain(|k, _| crate::models::kind_from_id(k).is_some());
+    s.model_dirs.retain(|k, _| crate::models::spec_by_id(k).is_some());
     s
 }
 
@@ -204,4 +217,24 @@ pub fn search_history_in(dir: &Path, root: &Path, query: &str) -> Vec<HistoryEnt
         .unwrap_or_default();
     entries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_keep_generation_params_per_kind_and_tolerate_older_files() {
+        let mut s = Settings::default();
+        let values: GenParamsMap = serde_json::from_value(serde_json::json!({ "speed": 1.2, "denoise": null })).unwrap();
+        s.gen_params.insert("omniVoice".into(), values);
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["genParams"]["omniVoice"]["speed"], 1.2);
+        let back: Settings = serde_json::from_value(json).unwrap();
+        assert_eq!(back, s);
+
+        let legacy: Settings =
+            serde_json::from_value(serde_json::json!({ "device": "cpu", "language": "en" })).unwrap();
+        assert!(legacy.gen_params.is_empty());
+    }
 }

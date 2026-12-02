@@ -26,14 +26,17 @@ futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 rust-i18n = "3"
 omnivoice = { path = "../../crates/omnivoice" }
+higgs-tts = { path = "../../crates/higgs-tts" }
 tts-common = { path = "../../crates/tts-common" }
 
 # Metal acceleration on macOS
 [target.'cfg(target_os = "macos")'.dependencies]
 omnivoice = { path = "../../crates/omnivoice", features = ["metal"] }
+higgs-tts = { path = "../../crates/higgs-tts", features = ["metal"] }
 
 # CUDA acceleration on Windows/Linux. omnivoice probes the CUDA stack at
 # startup (try_new_cuda) and falls back to CPU when the libraries are
 # absent, so these builds stay runnable on machines without CUDA.
 [target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
 omnivoice = { path = "../../crates/omnivoice", features = ["cuda", "cudnn"] }
+higgs-tts = { path = "../../crates/higgs-tts", features = ["cuda"] }

@@ -1,0 +1,18 @@
+# Golden token ids produced by HF tokenizers 0.22.2 on
+# higgs_tts_v3_tokenizer.json with add_special_tokens=false.
+# Format: text line, then space-separated ids, blank line between cases.
+
+I want a hero: an uncommon want
+40 1366 264 11821 25 458 40196 1366
+
+你好，世界！Hello, world. 123
+108386 3837 99489 6313 9707 11 1879 13 220 16 17 18
+
+I'm sure it's 2026 — let's go.
+40 2776 2704 432 594 220 17 15 17 21 1959 1077 594 728 13
+
+<|emotion:elation|>太棒了！Really?
+151681 99222 102321 34187 6313 48785 30
+
+  leading and trailing  
+220 6388 323 27748 256

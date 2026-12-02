@@ -105,6 +105,14 @@ const nl: Schema = {
     chunkThresh: 'Chunkdrempel',
     chunkThreshHint: 'Chunking wordt toegepast boven deze geschatte duur; standaard 30s',
     reset: 'Standaardwaarden herstellen',
+    // Higgs TTS 3 panel
+    length: 'Uitvoerlengte',
+    temperature: 'Temperatuur',
+    temperatureHint: 'Willekeur van de sampling — lager is stabieler; standaard 0.8',
+    topK: 'Top-K',
+    topKHint: 'Sample alleen uit de K meest waarschijnlijke tokens per stap; standaard 50',
+    maxNewTokens: 'Max. tokens',
+    maxNewTokensHint: 'Bovengrens van de generatie (25 tokens = 1 s audio); standaard 1024',
   },
   design: {
     any: 'Alle',
@@ -157,6 +165,8 @@ const nl: Schema = {
     noSampleHint: 'Presetstem heeft geen referentiefragment',
     samplePlayFail: 'Afspelen van fragment mislukt: {{msg}}',
     none: 'Geen stem geselecteerd',
+    noVoice: 'Geen gekloonde stem',
+    noVoiceMeta: 'Standaardstem van het model gebruiken',
     unknownVoice: 'Onbekende stem',
     preset: 'Preset',
     cloneTag: 'Gekloond',

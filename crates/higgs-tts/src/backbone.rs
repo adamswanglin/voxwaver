@@ -1,0 +1,531 @@
+//! Causal backbone: prompt prefill into a KV cache, then one step per
+//! Audio Frame.
+//!
+//! Qwen3-4B layout per layer: RMSNorm → GQA attention (per-head RMSNorm on
+//! Q and K, NeoX RoPE) → residual → RMSNorm → SwiGLU → residual. After 36
+//! layers a final norm feeds the Fused Head, reshaped to
+//! `[codebooks, codec_vocab]`; one step reads all eight codebooks at once.
+//!
+//! Activations run in F32: candle's quantized matmul kernels accept F32
+//! input on both CPU and Metal (Metal asserts on F16), so an F16 activation
+//! path would not run on the GPU. The KV cache stores F16 like the
+//! reference implementation's cache.
+//!
+//! The RoPE cos/sin table is rounded to bf16 precision to match the bf16
+//! arithmetic the model saw in training.
+
+use anyhow::{bail, ensure, Result};
+use candle_core::quantized::QMatMul;
+use candle_core::{DType, Device, Module, Tensor};
+use candle_nn::ops as nn_ops;
+
+use crate::config::HiggsConfig;
+use crate::prompt::AUDIO_PLACEHOLDER;
+use crate::weights::{Backbone, Layer, Linear, Weights};
+
+/// Where matmuls get their weights. `Dequantized` exists for the
+/// quantized-vs-dequantized parity check; production uses `Quantized`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatmulPath {
+    Quantized,
+    /// Dequantizes each matrix to F16 on every call — only for parity tests.
+    Dequantized,
+}
+
+/// Reference Codes feeding the prompt's Reference Audio slot.
+#[derive(Clone, Copy, Debug)]
+pub struct ReferenceCodes<'a> {
+    /// `[frames, n_codebooks]`, frame-major.
+    pub codes: &'a [i32],
+    pub frames: usize,
+}
+
+/// Teacher-forcing self-check over the Reference Audio slot.
+#[derive(Clone, Copy, Debug)]
+pub struct TeacherForcing {
+    /// Reference frames checked (one codebook-0 prediction each).
+    pub frames: usize,
+    /// Predictions that hit the true codebook-0 code.
+    pub top1: usize,
+}
+
+impl TeacherForcing {
+    pub fn accuracy(&self) -> f64 {
+        if self.frames == 0 {
+            0.0
+        } else {
+            self.top1 as f64 / self.frames as f64
+        }
+    }
+}
+
+/// Per-layer K/V history with one entry per processed position.
+pub struct KvCache {
+    keys: Vec<Option<Tensor>>,
+    values: Vec<Option<Tensor>>,
+    len: usize,
+    max_ctx: usize,
+    rope: RopeTable,
+}
+
+impl KvCache {
+    pub fn new(cfg: &HiggsConfig, max_ctx: usize, device: &Device) -> Result<Self> {
+        ensure!(max_ctx > 0 && max_ctx <= cfg.max_pos, "KV cache length {max_ctx} outside 1..={}", cfg.max_pos);
+        Ok(Self {
+            keys: vec![None; cfg.n_layers],
+            values: vec![None; cfg.n_layers],
+            len: 0,
+            max_ctx,
+            rope: RopeTable::new(cfg, max_ctx, device)?,
+        })
+    }
+
+    /// Positions already in the cache.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn max_ctx(&self) -> usize {
+        self.max_ctx
+    }
+
+    fn push(&mut self, layer: usize, k: Tensor, v: Tensor) -> Result<()> {
+        let k = match self.keys[layer].take() {
+            Some(old) => Tensor::cat(&[&old, &k], 0)?,
+            None => k,
+        };
+        let v = match self.values[layer].take() {
+            Some(old) => Tensor::cat(&[&old, &v], 0)?,
+            None => v,
+        };
+        self.keys[layer] = Some(k);
+        self.values[layer] = Some(v);
+        Ok(())
+    }
+
+    fn read(&self, layer: usize) -> Result<(&Tensor, &Tensor)> {
+        let k = self.keys[layer].as_ref().expect("layer written before read");
+        let v = self.values[layer].as_ref().expect("layer written before read");
+        Ok((k, v))
+    }
+}
+
+struct RopeTable {
+    cos: Tensor,
+    sin: Tensor,
+}
+
+impl RopeTable {
+    fn new(cfg: &HiggsConfig, len: usize, device: &Device) -> Result<Self> {
+        let half = cfg.head_dim / 2;
+        let inv_freq: Vec<f32> = (0..half)
+            .map(|i| (cfg.rope_theta).powf(-((2 * i) as f64) / cfg.head_dim as f64) as f32)
+            .collect();
+        let mut cos = Vec::with_capacity(len * half);
+        let mut sin = Vec::with_capacity(len * half);
+        for pos in 0..len {
+            for &freq in &inv_freq {
+                let angle = pos as f32 * freq;
+                cos.push(round_to_bf16(angle.cos()));
+                sin.push(round_to_bf16(angle.sin()));
+            }
+        }
+        Ok(Self {
+            cos: Tensor::from_vec(cos, (len, half), device)?,
+            sin: Tensor::from_vec(sin, (len, half), device)?,
+        })
+    }
+
+    /// Rotate `[t, heads, head_dim]` Q and K at positions `start..start + t`.
+    fn apply(&self, q: &Tensor, k: &Tensor, start: usize) -> Result<(Tensor, Tensor)> {
+        let t = q.dim(0)?;
+        let cos = self.cos.narrow(0, start, t)?.unsqueeze(1)?; // [t, 1, half]
+        let sin = self.sin.narrow(0, start, t)?.unsqueeze(1)?;
+        Ok((rotate_half(q, &cos, &sin)?, rotate_half(k, &cos, &sin)?))
+    }
+}
+
+/// NeoX rotation: pairs `(x[j], x[j + half])`, as Qwen3 applies it.
+fn rotate_half(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
+    let half = x.dim(2)? / 2;
+    let x1 = x.narrow(2, 0, half)?;
+    let x2 = x.narrow(2, half, half)?;
+    let first = x1.broadcast_mul(cos)?.sub(&x2.broadcast_mul(sin)?)?;
+    let second = x2.broadcast_mul(cos)?.add(&x1.broadcast_mul(sin)?)?;
+    Ok(Tensor::cat(&[&first, &second], 2)?)
+}
+
+/// Round to the nearest bf16 value, like torch's `.to(torch.bfloat16)`
+/// (round-to-nearest-even on the top 16 bits).
+fn round_to_bf16(x: f32) -> f32 {
+    if !x.is_finite() {
+        return x;
+    }
+    let bits = x.to_bits();
+    let lsb = (bits >> 16) & 1;
+    let rounded = bits.wrapping_add(0x7FFF + lsb);
+    f32::from_bits(rounded & 0xFFFF_0000)
+}
+
+fn qmatmul(w: &QMatMul, x: &Tensor, path: MatmulPath) -> Result<Tensor> {
+    match path {
+        MatmulPath::Quantized => Ok(w.forward(x)?),
+        MatmulPath::Dequantized => Ok(w.forward_via_f16(x)?),
+    }
+}
+
+fn linear(l: &Linear, x: &Tensor, path: MatmulPath) -> Result<Tensor> {
+    let y = qmatmul(&l.w, x, path)?;
+    match &l.b {
+        Some(b) => Ok(y.broadcast_add(b)?),
+        None => Ok(y),
+    }
+}
+
+impl Weights {
+    /// Prefill `prompt` (with Reference Codes filling its Reference Audio
+    /// slot, if any) and return the next step's logits `[codebooks, codec_vocab]`.
+    pub fn prefill(
+        &self,
+        prompt: &[i32],
+        reference: Option<ReferenceCodes<'_>>,
+        cache: &mut KvCache,
+    ) -> Result<Tensor> {
+        self.prefill_with_path(prompt, reference, cache, MatmulPath::Quantized)
+    }
+
+    pub fn prefill_with_path(
+        &self,
+        prompt: &[i32],
+        reference: Option<ReferenceCodes<'_>>,
+        cache: &mut KvCache,
+        path: MatmulPath,
+    ) -> Result<Tensor> {
+        let embeds = self.embed_prompt(prompt, reference)?;
+        let hidden = self.backbone.forward(&self.config, &embeds, cache, path)?;
+        self.backbone.last_logits(&self.config, &hidden, path)
+    }
+
+    /// Feed one step's eight codes (BOC/EOC allowed) and return the next
+    /// logits. The cache must already hold the prompt.
+    pub fn step(&self, codes: &[i32], cache: &mut KvCache) -> Result<Tensor> {
+        self.step_with_path(codes, cache, MatmulPath::Quantized)
+    }
+
+    pub fn step_with_path(&self, codes: &[i32], cache: &mut KvCache, path: MatmulPath) -> Result<Tensor> {
+        let embeds = self.fused_embeddings(&[codes])?; // [1, D]
+        let hidden = self.backbone.forward(&self.config, &embeds, cache, path)?;
+        self.backbone.last_logits(&self.config, &hidden, path)
+    }
+
+    /// Text embeddings with the Reference Audio block replaced by the
+    /// Delayed Stream of `reference`'s Fused Embeddings.
+    pub fn embed_prompt(&self, prompt: &[i32], reference: Option<ReferenceCodes<'_>>) -> Result<Tensor> {
+        let cfg = &self.config;
+        ensure!(!prompt.is_empty(), "prompt is empty");
+        let vocab = cfg.vocab_size as i64;
+        let mut ids = Vec::with_capacity(prompt.len());
+        for &t in prompt {
+            if t == AUDIO_PLACEHOLDER {
+                ids.push(0u32);
+            } else if t < 0 || t as i64 >= vocab {
+                bail!("prompt token {t} outside the text vocabulary");
+            } else {
+                ids.push(t as u32);
+            }
+        }
+        let ids = Tensor::new(ids.as_slice(), &self.device)?;
+        let text = self.backbone.token_embd.embedding(&ids)?.to_dtype(DType::F32)?;
+
+        let Some(reference) = reference else {
+            ensure!(
+                !prompt.contains(&AUDIO_PLACEHOLDER),
+                "prompt has audio placeholders but no Reference Codes"
+            );
+            return Ok(text);
+        };
+
+        let n = cfg.n_codebooks;
+        ensure!(
+            reference.codes.len() == reference.frames * n,
+            "reference codes are {} ids, expected {} frames × {n}",
+            reference.codes.len(),
+            reference.frames
+        );
+        for &code in reference.codes {
+            let in_vocab = (0..cfg.codec_vocab_size as i32).contains(&code);
+            ensure!(in_vocab, "reference code {code} outside the codec vocab");
+        }
+
+        let rows = reference.frames + n - 1;
+        let start = prompt
+            .iter()
+            .position(|&t| t == AUDIO_PLACEHOLDER)
+            .expect("placeholder presence checked above");
+        let slots = prompt[start..].iter().take_while(|&&t| t == AUDIO_PLACEHOLDER).count();
+        ensure!(
+            slots == rows,
+            "prompt reserves {slots} audio rows for {} reference frames, expected {rows}",
+            reference.frames
+        );
+
+        let delayed = crate::delayed::apply(reference.codes, reference.frames, n);
+        let audio = self.fused_embeddings(&[&delayed])?; // [rows, D]
+        let mut parts: Vec<&Tensor> = Vec::new();
+        let head = text.narrow(0, 0, start)?;
+        let tail_start = start + slots;
+        let tail = text.narrow(0, tail_start, prompt.len() - tail_start)?;
+        if start > 0 {
+            parts.push(&head);
+        }
+        parts.push(&audio);
+        if prompt.len() > tail_start {
+            parts.push(&tail);
+        }
+        Ok(Tensor::cat(&parts, 0)?)
+    }
+
+    /// Sum of the codebooks' Fused Embeddings for each Delayed Stream row
+    /// (`rows` is a list of `[step_count, n_codebooks]` blocks).
+    fn fused_embeddings(&self, rows: &[&[i32]]) -> Result<Tensor> {
+        let cfg = &self.config;
+        let n = cfg.n_codebooks;
+        for row in rows {
+            ensure!(row.len() % n == 0, "row of {} ids is not a multiple of {n}", row.len());
+        }
+        let row_count: usize = rows.iter().map(|r| r.len() / n).sum();
+        let mut acc: Option<Tensor> = None;
+        for c in 0..n {
+            let base = (c * cfg.codec_vocab_size) as i32;
+            let mut ids = Vec::with_capacity(row_count);
+            for row in rows {
+                for frame in row.chunks_exact(n) {
+                    let code = frame[c];
+                    let in_vocab = (0..cfg.codec_vocab_size as i32).contains(&code);
+                    ensure!(in_vocab, "code {code} outside the codec vocab");
+                    ids.push((base + code) as u32);
+                }
+            }
+            let ids = Tensor::new(ids.as_slice(), &self.device)?;
+            // Row lookup dequantizes per row, identical to dequantize-then-index.
+            let emb = self.backbone.fused_embed.embedding(&ids)?.to_dtype(DType::F32)?;
+            acc = Some(match acc {
+                None => emb,
+                Some(sum) => sum.add(&emb)?,
+            });
+        }
+        acc.ok_or_else(|| anyhow::anyhow!("no codebooks"))
+    }
+
+    /// Teacher-forcing self-check: run the prompt once and compare the
+    /// codebook-0 argmax at each Reference Audio row against the true code.
+    /// The `<|ref_audio|>` token's logits predict row 0, then each Delayed
+    /// Stream row's logits predict the next row.
+    pub fn teacher_forcing(&self, prompt: &[i32], reference: ReferenceCodes<'_>) -> Result<TeacherForcing> {
+        self.teacher_forcing_with_path(prompt, reference, MatmulPath::Quantized)
+    }
+
+    pub fn teacher_forcing_with_path(
+        &self,
+        prompt: &[i32],
+        reference: ReferenceCodes<'_>,
+        path: MatmulPath,
+    ) -> Result<TeacherForcing> {
+        let cfg = &self.config;
+        let n = cfg.n_codebooks;
+        let start = prompt
+            .iter()
+            .position(|&t| t == AUDIO_PLACEHOLDER)
+            .ok_or_else(|| anyhow::anyhow!("prompt has no audio placeholders"))?;
+        ensure!(start > 0, "audio placeholders must follow the <|ref_audio|> token");
+
+        let embeds = self.embed_prompt(prompt, Some(reference))?;
+        let t = embeds.dim(0)?;
+        ensure!(t <= cfg.max_pos, "prompt of {t} positions exceeds the model context");
+        let mut cache = KvCache::new(cfg, t, &self.device)?;
+        let hidden = self.backbone.forward_hidden(cfg, &embeds, &mut cache, path)?;
+
+        let x = nn_ops::rms_norm(&hidden, &self.backbone.output_norm, cfg.rms_norm_eps as f32)?;
+        let logits = qmatmul(&self.backbone.fused_head, &x, path)?; // [t, n * vocab]
+        let logits = logits.reshape((t, n, cfg.codec_vocab_size))?;
+        let cb0 = logits.narrow(1, 0, 1)?.squeeze(1)?; // [t, vocab]
+
+        let frames = reference.frames;
+        let rows = frames + n - 1;
+        ensure!(start + rows <= t, "prompt audio block overruns the embedded sequence");
+        let pick = cb0.narrow(0, start - 1, frames)?.argmax(1)?.to_vec1::<u32>()?;
+        let delayed = crate::delayed::apply(reference.codes, frames, n);
+        let top1 = (0..frames)
+            .filter(|&r| pick[r] as i32 == delayed[r * n])
+            .count();
+        Ok(TeacherForcing { frames, top1 })
+    }
+}
+
+impl Backbone {
+    /// Run `T` positions through the layers, appending them to `cache`, and
+    /// return the last position's hidden state `[d_model]`.
+    fn forward(&self, cfg: &HiggsConfig, embeds: &Tensor, cache: &mut KvCache, path: MatmulPath) -> Result<Tensor> {
+        let t = embeds.dim(0)?;
+        let hidden = self.forward_hidden(cfg, embeds, cache, path)?;
+        Ok(hidden.narrow(0, t - 1, 1)?.squeeze(0)?)
+    }
+
+    /// Like [`Backbone::forward`], but returns every position's hidden state
+    /// `[t, d_model]` (the teacher-forcing check needs all of them).
+    fn forward_hidden(&self, cfg: &HiggsConfig, embeds: &Tensor, cache: &mut KvCache, path: MatmulPath) -> Result<Tensor> {
+        let t = embeds.dim(0)?;
+        ensure!(t > 0, "no positions to run");
+        ensure!(
+            cache.len + t <= cache.max_ctx,
+            "context would reach {} positions, cache holds {}",
+            cache.len + t,
+            cache.max_ctx
+        );
+        let start = cache.len;
+        let mask = if t > 1 { Some(causal_mask(t, start, embeds.device())?) } else { None };
+        let eps = cfg.rms_norm_eps as f32;
+
+        let mut x = embeds.clone();
+        for (i, layer) in self.layers.iter().enumerate() {
+            let normed = nn_ops::rms_norm(&x, &layer.attn_norm, eps)?;
+            let attn = self.attend(cfg, layer, &normed, cache, i, start, mask.as_ref(), path)?;
+            x = x.add(&attn)?;
+            let normed = nn_ops::rms_norm(&x, &layer.ffn_norm, eps)?;
+            let gate = linear(&layer.ffn_gate, &normed, path)?;
+            let up = linear(&layer.ffn_up, &normed, path)?;
+            let down = linear(&layer.ffn_down, &(gate.silu()? * up)?, path)?;
+            x = x.add(&down)?;
+        }
+        cache.len = start + t;
+        Ok(x)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attend(
+        &self,
+        cfg: &HiggsConfig,
+        layer: &Layer,
+        x: &Tensor,
+        cache: &mut KvCache,
+        layer_idx: usize,
+        start: usize,
+        mask: Option<&Tensor>,
+        path: MatmulPath,
+    ) -> Result<Tensor> {
+        let (hd, nh, nkv) = (cfg.head_dim, cfg.n_heads, cfg.n_kv_heads);
+        let eps = cfg.rms_norm_eps as f32;
+        let t = x.dim(0)?;
+
+        let q = linear(&layer.attn_q, x, path)?.reshape((t, nh, hd))?;
+        let k = linear(&layer.attn_k, x, path)?.reshape((t, nkv, hd))?;
+        let v = linear(&layer.attn_v, x, path)?.reshape((t, nkv, hd))?;
+        let q = nn_ops::rms_norm(&q, &layer.attn_q_norm, eps)?;
+        let k = nn_ops::rms_norm(&k, &layer.attn_k_norm, eps)?;
+        let (q, k) = cache.rope.apply(&q, &k, start)?;
+
+        cache.push(layer_idx, k.to_dtype(DType::F16)?, v.to_dtype(DType::F16)?)?;
+        let (k_all, v_all) = cache.read(layer_idx)?;
+        let k_all = expand_kv(&k_all.to_dtype(DType::F32)?, nh)?; // [nh, Lk, hd]
+        let v_all = expand_kv(&v_all.to_dtype(DType::F32)?, nh)?;
+
+        let q = q.transpose(0, 1)?.contiguous()?; // [nh, t, hd]
+        let k_t = k_all.transpose(1, 2)?.contiguous()?; // [nh, hd, Lk]
+        let scores = q.matmul(&k_t)?; // [nh, t, Lk]
+        let scale = 1.0 / (hd as f64).sqrt();
+        let scores = (&scores * scale)?;
+        let scores = match mask {
+            Some(mask) => scores.broadcast_add(&mask.unsqueeze(0)?)?,
+            None => scores,
+        };
+        let probs = nn_ops::softmax_last_dim(&scores)?;
+        let out = probs.matmul(&v_all)?; // [nh, t, hd]
+        let out = out.transpose(0, 1)?.contiguous()?.reshape((t, nh * hd))?;
+        linear(&layer.attn_output, &out, path)
+    }
+
+    /// Final norm + Fused Head on the last position: `[codebooks, codec_vocab]`.
+    fn last_logits(&self, cfg: &HiggsConfig, hidden: &Tensor, path: MatmulPath) -> Result<Tensor> {
+        let x = hidden.unsqueeze(0)?; // [1, d_model]
+        let x = nn_ops::rms_norm(&x, &self.output_norm, cfg.rms_norm_eps as f32)?;
+        let logits = qmatmul(&self.fused_head, &x, path)?; // [1, codebooks * vocab]
+        Ok(logits.reshape((cfg.n_codebooks, cfg.codec_vocab_size))?)
+    }
+}
+
+/// Repeat each KV head `n_heads / n_kv` times, consecutively, for GQA.
+fn expand_kv(x: &Tensor, n_heads: usize) -> Result<Tensor> {
+    let (lk, n_kv, hd) = x.dims3()?;
+    let grp = n_heads / n_kv;
+    let x = x.transpose(0, 1)?; // [n_kv, Lk, hd]
+    if grp == 1 {
+        return Ok(x.contiguous()?);
+    }
+    Ok(x.unsqueeze(1)?
+        .broadcast_as((n_kv, grp, lk, hd))?
+        .contiguous()?
+        .reshape((n_heads, lk, hd))?)
+}
+
+/// Additive causal mask `[t, start + t]`: query `start + i` sees keys `0..=start + i`.
+fn causal_mask(t: usize, start: usize, device: &Device) -> Result<Tensor> {
+    let lk = start + t;
+    let mut mask = Vec::with_capacity(t * lk);
+    for i in 0..t {
+        let visible = start + i + 1;
+        for j in 0..lk {
+            mask.push(if j < visible { 0f32 } else { f32::NEG_INFINITY });
+        }
+    }
+    Ok(Tensor::from_vec(mask, (t, lk), device)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bf16_rounding_matches_the_half_crate() {
+        let values = [0.0f32, 1.0, -1.0, 0.1, std::f32::consts::PI, 1e-4, 12345.678, -0.717];
+        for &v in &values {
+            let expected = Tensor::new(&[v], &Device::Cpu)
+                .unwrap()
+                .to_dtype(DType::BF16)
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()[0];
+            assert_eq!(round_to_bf16(v), expected, "value {v}");
+        }
+    }
+
+    #[test]
+    fn causal_mask_hides_the_future() {
+        let mask = causal_mask(3, 0, &Device::Cpu).unwrap().to_vec2::<f32>().unwrap();
+        assert_eq!(mask[0], [0.0, f32::NEG_INFINITY, f32::NEG_INFINITY]);
+        assert_eq!(mask[1], [0.0, 0.0, f32::NEG_INFINITY]);
+        assert_eq!(mask[2], [0.0, 0.0, 0.0]);
+        // Continuation: two cached positions, query rows start at position 2.
+        let mask = causal_mask(1, 2, &Device::Cpu).unwrap().to_vec2::<f32>().unwrap();
+        assert_eq!(mask[0], [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn kv_expansion_repeats_each_head_consecutively() {
+        let x = Tensor::arange(0f32, 2.0 * 2.0 * 2.0, &Device::Cpu)
+            .unwrap()
+            .reshape((2, 2, 2))
+            .unwrap();
+        let expanded = expand_kv(&x, 4).unwrap();
+        let rows = expanded.to_vec3::<f32>().unwrap();
+        // Heads 0,1 come from kv head 0; heads 2,3 from kv head 1.
+        assert_eq!(rows[0], rows[1]);
+        assert_eq!(rows[2], rows[3]);
+        assert_ne!(rows[0], rows[2]);
+    }
+}

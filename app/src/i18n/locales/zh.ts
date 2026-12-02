@@ -103,6 +103,14 @@ const zh = {
     chunkThresh: '分块阈值',
     chunkThreshHint: '估计时长超过该值才启用分块；默认 30s',
     reset: '恢复默认',
+    // Higgs TTS 3 panel
+    length: '输出长度',
+    temperature: '温度',
+    temperatureHint: '采样的随机程度，越低越稳定；默认 0.8',
+    topK: 'Top-K',
+    topKHint: '每步只从概率最高的 K 个 token 中采样；默认 50',
+    maxNewTokens: '最大 token 数',
+    maxNewTokensHint: '生成上限（25 token = 1 秒音频）；默认 1024',
   },
   design: {
     any: '不限',
@@ -155,6 +163,8 @@ const zh = {
     noSampleHint: '预置音色无参考样本',
     samplePlayFail: '样本播放失败：{{msg}}',
     none: '未选择音色',
+    noVoice: '不使用克隆声音',
+    noVoiceMeta: '使用模型默认音色',
     unknownVoice: '未知声音',
     preset: '预置',
     cloneTag: '克隆',

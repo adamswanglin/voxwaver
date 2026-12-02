@@ -53,8 +53,8 @@ async fn run_download(
     source: &str,
 ) -> Result<(), String> {
     let ctx = app.state::<AppCtx>();
-    let kind = models::kind_from_id(model).ok_or_else(|| format!("unknown model {model:?}"))?;
-    let spec: &ModelSpec = models::spec(kind);
+    let spec: &ModelSpec =
+        models::spec_by_id(model).ok_or_else(|| format!("unknown model {model:?}"))?;
     let base = match source {
         "hf" => format!("https://huggingface.co/{}/resolve/{}/", spec.hf_repo, spec.hf_rev),
         "modelscope" => {
@@ -65,7 +65,7 @@ async fn run_download(
         }
         other => return Err(format!("unknown source {other:?} (hf|modelscope)")),
     };
-    let dir = ctx.dirs().model_download_dir(kind);
+    let dir = ctx.dirs().model_download_dir(spec.id);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let cancel = state.dl_cancel.clone();
     cancel.clear();

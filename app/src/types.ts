@@ -9,6 +9,8 @@ export interface Settings {
   /** TTS output language tag ('' = auto: not passed to the model) */
   outputLanguage: string
   seed: number
+  /** Generation-parameter values per Model Kind (keyed by `EngineStatus.kind`) */
+  genParams: Record<string, GenParamsMap>
 }
 
 export interface VoiceView {
@@ -42,12 +44,25 @@ export interface HistoryEntry {
   wavRel: string
   wavAbs: string
   createdAt: number
+  /** legacy slots; kept so entries written by older builds still parse */
   params: GenParams
+  /** the parameters actually sent, keyed by the engine's schema ids
+   *  (absent in entries written before it was tracked) */
+  genParams?: Record<string, unknown>
 }
 
+/** Engine family (serde camelCase of the backend's `ModelKind`); several
+ *  Model Specs (e.g. quantization variants) can share one. */
+export type ModelKind = 'omniVoice' | 'higgsTts3'
+
 export interface ModelStatus {
+  /** Model Spec id */
   model: string
   displayName: string
+  kind: ModelKind
+  /** one line shown in the model list (license notes included) */
+  description: string
+  sizeHint: string
   installed: boolean
   path: string | null
   missingFiles: string[]
@@ -56,9 +71,41 @@ export interface ModelStatus {
   active: boolean
 }
 
+/** Shared tail of a Model Kind's generation-parameter schema: the UI renders
+ *  its advanced panel from the list the backend sends. `label` / `hint` /
+ *  `section` are i18n keys; consecutive controls sharing a section are
+ *  grouped under one header. */
+interface ParamMeta {
+  id: string
+  label: string
+  hint: string
+  section: string
+}
+
+interface ParamNumeric {
+  min: number
+  max: number
+  step: number
+  default: number
+  /** value suffix shown next to the number ("×", "s"); absent = bare number */
+  unit?: string
+  /** `number` = free numeric input where empty keeps the engine default; absent = slider */
+  widget?: 'number'
+}
+
+export type ParamSpec =
+  | (ParamMeta & ParamNumeric & { type: 'float' | 'int' })
+  | (ParamMeta & { type: 'bool'; default: boolean })
+
+/** Generation parameters keyed by schema id; `null` = keep the engine default. */
+export type GenParamsMap = Record<string, unknown>
+
 export interface EngineStatus {
   ready: boolean
   model: string
+  kind: ModelKind
+  /** parameter schema of the active Model Kind */
+  params: ParamSpec[]
   modelDir: string | null
   device: string
 }
@@ -105,9 +152,11 @@ export interface GenerateReq {
   /** OmniVoice style instruction */
   instruct: string | null
   seed: number
-  /** Generation-parameter overrides; `null` fields keep the engine defaults
-   *  (mirrors the backend's GenOverrides). */
-  overrides: GenOverrides
+  /** Generation parameters keyed by the active engine's schema ids; absent or null entries keep the engine defaults. */
+  params?: GenParamsMap
+  /** Legacy OmniVoice-only overrides; the backend still accepts this shape
+   *  (as an alias of `params`) but the UI no longer sends it. */
+  overrides?: GenOverrides
 }
 
 /** Per-request generation overrides (mirror of the official

@@ -105,6 +105,14 @@ const ja: Schema = {
     chunkThresh: 'チャンク閾値',
     chunkThreshHint: '推定長がこの値を超えた場合に分割を有効化。既定 30s',
     reset: '既定に戻す',
+    // Higgs TTS 3 panel
+    length: '出力の長さ',
+    temperature: '温度',
+    temperatureHint: 'サンプリングのランダム性。低いほど安定；デフォルト 0.8',
+    topK: 'Top-K',
+    topKHint: '各ステップで確率の高い上位 K トークンのみからサンプリング；デフォルト 50',
+    maxNewTokens: '最大トークン数',
+    maxNewTokensHint: '生成上限（25 トークン = 1 秒の音声）；デフォルト 1024',
   },
   design: {
     any: '不問',
@@ -157,6 +165,8 @@ const ja: Schema = {
     noSampleHint: 'プリセット音声に参考サンプルはありません',
     samplePlayFail: 'サンプルの再生に失敗しました：{{msg}}',
     none: '音色未選択',
+    noVoice: 'クローン音声を使わない',
+    noVoiceMeta: 'モデルのデフォルトの声を使用',
     unknownVoice: '不明な声',
     preset: 'プリセット',
     cloneTag: 'クローン',
