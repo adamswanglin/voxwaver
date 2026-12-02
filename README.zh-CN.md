@@ -33,6 +33,13 @@
 | Windows | `.exe` 安装器 | CUDA（无 NVIDIA 显卡时自动回退 CPU） |
 | Linux | `.AppImage` / `.deb` | CUDA（无 NVIDIA 显卡时自动回退 CPU） |
 
+**macOS：应用未签名**（没有 Apple 开发者账号），首次直接打开会提示"已损坏"。
+安装后先执行一次以下命令清除隔离属性（之后每装一个新版本同样需要），即可正常打开：
+
+```sh
+xattr -cr /Applications/VoxWeaver.app
+```
+
 ## 快速上手
 
 1. 安装并打开应用，无需配置任何环境；

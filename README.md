@@ -36,6 +36,15 @@ works out of the box after installation:
 | Windows | `.exe` installer | CUDA (automatic CPU fallback without an NVIDIA GPU) |
 | Linux | `.AppImage` / `.deb` | CUDA (automatic CPU fallback without an NVIDIA GPU) |
 
+**macOS: the app is not signed** (no Apple Developer account), so Gatekeeper
+reports it as "damaged" on first launch. Clear the quarantine attribute once
+after installing (and again after installing a new version), then open it
+normally:
+
+```sh
+xattr -cr /Applications/VoxWeaver.app
+```
+
 ## Getting Started
 
 1. Install and open the app — no environment setup required.
