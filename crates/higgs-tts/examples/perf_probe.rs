@@ -139,10 +139,12 @@ fn main() -> Result<()> {
             w.step(&step_codes, &mut cache).unwrap()
         });
         let k = Tensor::randn(0f32, 1f32, (len, nkv, hd), &device)?.to_dtype(DType::F16)?;
-        let v = Tensor::randn(0f32, 1f32, (len, nkv, hd), &device)?.to_dtype(DType::F16)?;
-        rep.bench(&device, "step glue", format!("transpose+contiguous k,v x36 at L={len}"), iters, || {
+        let row = k.narrow(0, 0, 1)?.transpose(0, 1)?.contiguous()?;
+        let full = Tensor::zeros((nkv, len + 64, hd), DType::F16, &device)?;
+        rep.bench(&device, "step glue", format!("append one row in place, k,v x36 at L={len}"), iters, || {
             for _ in 0..nl {
-                let _ = (k.transpose(0, 1)?.contiguous()?, v.transpose(0, 1)?.contiguous()?);
+                full.slice_set(&row, 1, len)?;
+                full.slice_set(&row, 1, len)?;
             }
             Ok::<_, candle_core::Error>(())
         });

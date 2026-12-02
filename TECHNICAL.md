@@ -87,8 +87,8 @@ cargo run -p higgs-tts --features metal --release --example perf_probe -- \
 
 | Scenario | Time | Notes |
 | --- | --- | --- |
-| Decode step, cache length 286 / 526 / 1086 | 51 / 70 / 115 ms | fused `sdpa` vector kernel over the F16 cache; the explicit path took 193 / 327 / 654 ms (3.6–5.7× faster in back-to-back runs) |
-| KV cache copies per step (k, v × 36 layers) at L = 286 / 526 / 1086 | 18 / 34 / 77 ms | the `transpose + contiguous()` the fused kernel needs on the `[L, kv heads, dim]` cache: the generic strided copy runs at a few GB/s, and is now what makes the step grow with L |
+| Decode step, cache length 286 / 526 / 1086 | 30 / 31 / 33 ms | flat in the cache length: the fused `sdpa` vector kernel reads the F16 KV cache in place, so a step is the weight reads plus launch overhead. Explicit attention over a copy-grown cache took 193 / 327 / 654 ms |
+| Appending one position to the KV cache (k, v × 36 layers) | 0.1–0.3 ms | `slice_set` into preallocated `[kv heads, max_ctx, dim]` buffers |
 | Weight reads per step (7 QMatMul × 36 layers) | 25 ms | q/k/v/o 78 GB/s, gate/up/down 81 GB/s of 120 GB/s peak; the floor for a decode step |
 | Fused-attention floor (`sdpa` × 36) at L = 307 / 547 / 1107 | 0.8 / 1.3 / 3.4 ms | the attention block itself, now what the step runs |
 | Prefill, 526 positions | 3.7 s | MM path 2.09 s (2.17 TFLOPS); attention glue 0.7 s |

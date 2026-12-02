@@ -61,11 +61,17 @@ impl TeacherForcing {
     }
 }
 
-/// Per-layer K/V history with one entry per processed position.
+/// Per-layer K/V history, `[kv heads, max_ctx, head dim]` F16 with the
+/// positions written in place. The head-major layout lets the fused
+/// attention kernel read a prefix of the cache as a strided view, so a
+/// decode step copies nothing but the row it appends.
 pub struct KvCache {
     keys: Vec<Option<Tensor>>,
     values: Vec<Option<Tensor>>,
     len: usize,
+    /// Positions written by the forward pass in progress; the layer loop
+    /// writes before `len` advances.
+    written: usize,
     max_ctx: usize,
     rope: RopeTable,
 }
@@ -77,6 +83,7 @@ impl KvCache {
             keys: vec![None; cfg.n_layers],
             values: vec![None; cfg.n_layers],
             len: 0,
+            written: 0,
             max_ctx,
             rope: RopeTable::new(cfg, max_ctx, device)?,
         })
@@ -95,24 +102,31 @@ impl KvCache {
         self.max_ctx
     }
 
+    /// Append `t` positions of `[t, kv heads, head dim]` F16 K and V.
     fn push(&mut self, layer: usize, k: Tensor, v: Tensor) -> Result<()> {
-        let k = match self.keys[layer].take() {
-            Some(old) => Tensor::cat(&[&old, &k], 0)?,
-            None => k,
+        let k = k.transpose(0, 1)?.contiguous()?; // [kv heads, t, hd]
+        let v = v.transpose(0, 1)?.contiguous()?;
+        let shape = (k.dim(0)?, self.max_ctx, k.dim(2)?);
+        let slot = |old: Option<Tensor>| -> Result<Tensor> {
+            match old {
+                Some(old) => Ok(old),
+                None => Ok(Tensor::zeros(shape, DType::F16, k.device())?),
+            }
         };
-        let v = match self.values[layer].take() {
-            Some(old) => Tensor::cat(&[&old, &v], 0)?,
-            None => v,
-        };
-        self.keys[layer] = Some(k);
-        self.values[layer] = Some(v);
+        self.keys[layer] = Some(slot(self.keys[layer].take())?);
+        self.values[layer] = Some(slot(self.values[layer].take())?);
+        self.keys[layer].as_ref().unwrap().slice_set(&k, 1, self.len)?;
+        self.values[layer].as_ref().unwrap().slice_set(&v, 1, self.len)?;
+        self.written = self.len + k.dim(1)?;
         Ok(())
     }
 
-    fn read(&self, layer: usize) -> Result<(&Tensor, &Tensor)> {
+    /// The `len` positions cached so far, as `[kv heads, len, head dim]`
+    /// views into the layer's buffers.
+    fn read(&self, layer: usize) -> Result<(Tensor, Tensor)> {
         let k = self.keys[layer].as_ref().expect("layer written before read");
         let v = self.values[layer].as_ref().expect("layer written before read");
-        Ok((k, v))
+        Ok((k.narrow(1, 0, self.written)?, v.narrow(1, 0, self.written)?))
     }
 }
 
@@ -432,21 +446,18 @@ impl Backbone {
         let (q, k) = cache.rope.apply(&q, &k, start)?;
 
         cache.push(layer_idx, k.to_dtype(DType::F16)?, v.to_dtype(DType::F16)?)?;
-        let (k_all, v_all) = cache.read(layer_idx)?;
+        let (k_all, v_all) = cache.read(layer_idx)?; // [nkv, Lk, hd] views
         let scale = 1.0 / (hd as f64).sqrt();
         if t == 1 && fused && k_all.device().is_metal() {
-            // Fused vector kernel: GQA in-kernel over the F16 cache, no
-            // head expansion or transposes.
+            // Fused vector kernel: GQA in-kernel, reading the cache in place.
             let q = q.to_dtype(DType::F16)?.transpose(0, 1)?.unsqueeze(0)?; // [1, nh, 1, hd]
-            let k4 = k_all.transpose(0, 1)?.contiguous()?.unsqueeze(0)?; // [1, nkv, Lk, hd]
-            let v4 = v_all.transpose(0, 1)?.contiguous()?.unsqueeze(0)?;
-            let out = nn_ops::sdpa(&q, &k4, &v4, None, false, scale as f32, 1.0)?;
+            let out = nn_ops::sdpa(&q, &k_all.unsqueeze(0)?, &v_all.unsqueeze(0)?, None, false, scale as f32, 1.0)?;
             let out = out.to_dtype(DType::F32)?.reshape((1, nh * hd))?;
             return linear(&layer.attn_output, &out, path);
         }
 
-        let k_all = expand_kv(&k_all.to_dtype(DType::F32)?, nh)?; // [nh, Lk, hd]
-        let v_all = expand_kv(&v_all.to_dtype(DType::F32)?, nh)?;
+        let k_all = expand_kv(&k_all.contiguous()?.to_dtype(DType::F32)?, nh)?; // [nh, Lk, hd]
+        let v_all = expand_kv(&v_all.contiguous()?.to_dtype(DType::F32)?, nh)?;
 
         let q = q.transpose(0, 1)?.contiguous()?; // [nh, t, hd]
         let k_t = k_all.transpose(1, 2)?.contiguous()?; // [nh, hd, Lk]
@@ -472,10 +483,10 @@ impl Backbone {
 }
 
 /// Repeat each KV head `n_heads / n_kv` times, consecutively, for GQA.
+/// `x` is `[kv heads, positions, head dim]`.
 fn expand_kv(x: &Tensor, n_heads: usize) -> Result<Tensor> {
-    let (lk, n_kv, hd) = x.dims3()?;
+    let (n_kv, lk, hd) = x.dims3()?;
     let grp = n_heads / n_kv;
-    let x = x.transpose(0, 1)?; // [n_kv, Lk, hd]
     if grp == 1 {
         return Ok(x.contiguous()?);
     }
@@ -531,6 +542,7 @@ mod tests {
 
     #[test]
     fn kv_expansion_repeats_each_head_consecutively() {
+        // [kv heads, positions, head dim] = [2, 2, 2]
         let x = Tensor::arange(0f32, 2.0 * 2.0 * 2.0, &Device::Cpu)
             .unwrap()
             .reshape((2, 2, 2))
@@ -541,6 +553,35 @@ mod tests {
         assert_eq!(rows[0], rows[1]);
         assert_eq!(rows[2], rows[3]);
         assert_ne!(rows[0], rows[2]);
+    }
+
+    #[test]
+    fn kv_cache_appends_in_place_and_reads_the_prefix() -> Result<()> {
+        let cfg = HiggsConfig::default();
+        let (nkv, hd) = (cfg.n_kv_heads, cfg.head_dim);
+        let max_ctx = 8;
+        let mut cache = KvCache::new(&cfg, max_ctx, &Device::Cpu)?;
+        let rows = |t: usize, offset: f32| -> Result<Tensor> {
+            let n = (t * nkv * hd) as f32;
+            Ok(Tensor::arange(offset, offset + n, &Device::Cpu)?.reshape((t, nkv, hd))?.to_dtype(DType::F16)?)
+        };
+        let (k0, v0, k1, v1) = (rows(3, 0.)?, rows(3, 100.)?, rows(1, 200.)?, rows(1, 300.)?);
+        cache.push(0, k0.clone(), v0.clone())?;
+        let (k, _) = cache.read(0)?;
+        assert_eq!(k.dims(), &[nkv, 3, hd], "the current forward's rows are readable before len advances");
+        cache.len = 3; // the forward pass advances the length once all layers are written
+        cache.push(0, k1.clone(), v1.clone())?;
+        let (k, v) = cache.read(0)?;
+        assert_eq!(k.dims(), &[nkv, 4, hd]);
+        // Head-major with room for the whole context: what the fused kernel indexes.
+        assert_eq!(k.stride(), &[max_ctx * hd, hd, 1]);
+        let want_k = Tensor::cat(&[&k0, &k1], 0)?.transpose(0, 1)?.to_dtype(DType::F32)?;
+        let want_v = Tensor::cat(&[&v0, &v1], 0)?.transpose(0, 1)?.to_dtype(DType::F32)?;
+        let diff = (k.to_dtype(DType::F32)? - want_k)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert_eq!(diff, 0.0);
+        let diff = (v.to_dtype(DType::F32)? - want_v)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert_eq!(diff, 0.0);
+        Ok(())
     }
 
     /// The fused vector kernel over an F16 cache must reproduce the explicit
@@ -554,8 +595,17 @@ mod tests {
         let (nh, nkv, hd, l) = (32usize, 8, 128, 11);
         let scale = 1.0 / (hd as f64).sqrt();
         let q = Tensor::randn(0f32, 1f32, (1, nh, hd), &device).unwrap().to_dtype(DType::F16).unwrap().transpose(0, 1).unwrap().unsqueeze(0).unwrap();
-        let k = Tensor::randn(0f32, 1f32, (l, nkv, hd), &device).unwrap().to_dtype(DType::F16).unwrap().transpose(0, 1).unwrap().contiguous().unwrap().unsqueeze(0).unwrap();
-        let v = Tensor::randn(0f32, 1f32, (l, nkv, hd), &device).unwrap().to_dtype(DType::F16).unwrap().transpose(0, 1).unwrap().contiguous().unwrap().unsqueeze(0).unwrap();
+        // K and V live in `[kv heads, max_ctx, hd]` buffers like the cache;
+        // the kernel must read the `l`-position view of them.
+        let max_ctx = 2 * l;
+        let cache = |t: Tensor| -> Result<Tensor> {
+            let t = t.transpose(0, 1)?.contiguous()?;
+            let full = Tensor::zeros((nkv, max_ctx, hd), DType::F16, t.device())?;
+            full.slice_set(&t, 1, 0)?;
+            Ok(full.narrow(1, 0, l)?.unsqueeze(0)?)
+        };
+        let k = cache(Tensor::randn(0f32, 1f32, (l, nkv, hd), &device)?.to_dtype(DType::F16)?).unwrap();
+        let v = cache(Tensor::randn(0f32, 1f32, (l, nkv, hd), &device)?.to_dtype(DType::F16)?).unwrap();
         let got = nn_ops::sdpa(&q, &k, &v, None, false, scale as f32, 1.0).unwrap().to_dtype(DType::F32).unwrap().reshape((1, nh * hd)).unwrap();
 
         let expand = |t: &Tensor| -> Result<Tensor> {
