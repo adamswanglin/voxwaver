@@ -44,15 +44,9 @@ impl Reporter {
     }
 
     /// Warm up once, then time `iters` runs with one device sync at the end.
-    fn bench<R>(
-        &mut self,
-        device: &Device,
-        section: &'static str,
-        label: String,
-        iters: usize,
-        mut f: impl FnMut() -> R,
-    ) -> (R, f64) {
-        let r = std::hint::black_box(f());
+    /// Returns the milliseconds per run.
+    fn bench<R>(&mut self, device: &Device, section: &'static str, label: String, iters: usize, mut f: impl FnMut() -> R) -> f64 {
+        std::hint::black_box(f());
         sync(device).unwrap();
         let t0 = Instant::now();
         for _ in 0..iters {
@@ -61,7 +55,7 @@ impl Reporter {
         sync(device).unwrap();
         let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
         self.rows.push((section, label, ms, String::new()));
-        (r, ms)
+        ms
     }
 
     fn add(&mut self, section: &'static str, label: String, ms: f64, note: String) {
@@ -82,11 +76,12 @@ impl Reporter {
 
 fn rotate_half(x: &Tensor, cos: &Tensor, sin: &Tensor) -> candle_core::Result<Tensor> {
     let half = x.dim(2)? / 2;
-    let x1 = x.narrow(2, 0, half)?;
-    let x2 = x.narrow(2, half, half)?;
-    let first = x1.broadcast_mul(cos)?.sub(&x2.broadcast_mul(sin)?)?;
-    let second = x2.broadcast_mul(cos)?.add(&x1.broadcast_mul(sin)?)?;
-    Tensor::cat(&[&first, &second], 2)
+    let heads = x.dim(1)?;
+    let cos = Tensor::cat(&[cos, cos], 2)?;
+    let sin = Tensor::cat(&[&sin.affine(-1., 0.)?, sin], 2)?;
+    let (cos, sin) = (Tensor::cat(&vec![cos; heads], 1)?, Tensor::cat(&vec![sin; heads], 1)?);
+    let swapped = Tensor::cat(&[&x.narrow(2, half, half)?, &x.narrow(2, 0, half)?], 2)?;
+    x.mul(&cos)?.add(&swapped.mul(&sin)?)
 }
 
 /// One prefill with a random `ref_frames`-frame reference, timed on its own.
@@ -157,19 +152,19 @@ fn main() -> Result<()> {
     let x_ff = Tensor::randn(0f32, 1f32, (1, ff), &device)?;
     let qkvo_bytes = (nl * (2 * d * nh * hd + 2 * d * nkv * hd)) as f64 * 0.5625;
     let mlp_bytes = (nl * 3 * d * ff) as f64 * 0.5625;
-    let (_, t_qkvo) = rep.bench(&device, "weights", "q/k/v/o x36 at m=1".into(), iters, || {
+    let t_qkvo = rep.bench(&device, "weights", "q/k/v/o x36 at m=1".into(), iters, || {
         for l in &w.backbone.layers {
             let _ = (l.attn_q.w.forward(&x)?, l.attn_k.w.forward(&x)?, l.attn_v.w.forward(&x)?, l.attn_output.w.forward(&x_o)?);
         }
         Ok::<_, candle_core::Error>(())
     });
-    let (_, t_mlp) = rep.bench(&device, "weights", "gate/up/down x36 at m=1".into(), iters, || {
+    let t_mlp = rep.bench(&device, "weights", "gate/up/down x36 at m=1".into(), iters, || {
         for l in &w.backbone.layers {
             let _ = (l.ffn_gate.w.forward(&x)?, l.ffn_up.w.forward(&x)?, l.ffn_down.w.forward(&x_ff)?);
         }
         Ok::<_, candle_core::Error>(())
     });
-    let (_, t_head) = rep.bench(&device, "weights", "fused_head at m=1".into(), iters, || {
+    let t_head = rep.bench(&device, "weights", "fused_head at m=1".into(), iters, || {
         w.backbone.fused_head.forward(&x)
     });
     rep.add("weights", "q/k/v/o bandwidth".into(), t_qkvo, format!("{:.0} GB/s", qkvo_bytes / (t_qkvo / 1e3) / 1e9));
@@ -194,19 +189,159 @@ fn main() -> Result<()> {
         });
     }
 
+    // [prefill attention] the tiled kernel x36 over a cache the block
+    // continues, with and without the transposes around it
+    let p_iters = 3;
+    let t = STEP_LENGTHS[1];
+    let cache_l = t + 64;
+    let kc = Tensor::randn(0f32, 1f32, (nkv, cache_l, hd), &device)?.to_dtype(DType::F16)?;
+    let vc = Tensor::randn(0f32, 1f32, (nkv, cache_l, hd), &device)?.to_dtype(DType::F16)?;
+    let kv = kc.narrow(1, 0, t)?.unsqueeze(0)?;
+    let vv = vc.narrow(1, 0, t)?.unsqueeze(0)?;
+    let qt = Tensor::randn(0f32, 1f32, (1, nh, t, hd), &device)?.to_dtype(DType::F16)?;
+    let q3 = qt.squeeze(0)?.transpose(0, 1)?;
+    rep.bench(&device, "prefill attention", format!("sdpa tiled x36 at t={t}"), p_iters, || {
+        for _ in 0..nl {
+            let _ = nn_ops::sdpa(&qt, &kv, &vv, None, true, scale, 1.0)?;
+        }
+        Ok::<_, candle_core::Error>(())
+    });
+    rep.bench(&device, "prefill attention", format!("same, with q and out transposes, t={t}"), p_iters, || {
+        for _ in 0..nl {
+            let q = q3.transpose(0, 1)?.contiguous()?.unsqueeze(0)?;
+            let o = nn_ops::sdpa(&q, &kv, &vv, None, true, scale, 1.0)?;
+            let _ = o.to_dtype(DType::F32)?.squeeze(0)?.transpose(0, 1)?.contiguous()?;
+        }
+        Ok::<_, candle_core::Error>(())
+    });
+    rep.bench(&device, "prefill attention", format!("same, with q strided and out gathered by cat of head slices, t={t}"), p_iters, || {
+        for _ in 0..nl {
+            let o = nn_ops::sdpa(&qt, &kv, &vv, None, true, scale, 1.0)?.to_dtype(DType::F32)?.squeeze(0)?; // [nh, t, hd]
+            let heads: Vec<Tensor> = (0..nh).map(|h| -> candle_core::Result<Tensor> { o.narrow(0, h, 1)?.squeeze(0) }).collect::<candle_core::Result<Vec<_>>>()?;
+            let _ = Tensor::cat(&heads, 1)?;
+        }
+        Ok::<_, candle_core::Error>(())
+    });
+    // [prefill glue] the per-layer elementwise work around the matmuls,
+    // which only runs on contiguous operands: a binary op with a stride-0
+    // operand takes the strided Metal kernel at about a tenth of the speed
+    let half = hd / 2;
+    let qa = Tensor::randn(0f32, 1f32, (t, nh, hd), &device)?;
+    let ka = Tensor::randn(0f32, 1f32, (t, nkv, hd), &device)?;
+    let cos = Tensor::randn(0f32, 1f32, (t, 1, half), &device)?;
+    let sin = Tensor::randn(0f32, 1f32, (t, 1, half), &device)?;
+    rep.bench(&device, "prefill glue", format!("rope on q and k x36 at t={t}"), p_iters, || {
+        for _ in 0..nl {
+            let _ = (rotate_half(&qa, &cos, &sin)?, rotate_half(&ka, &cos, &sin)?);
+        }
+        Ok::<_, candle_core::Error>(())
+    });
+    rep.bench(&device, "prefill glue", format!("  rope: cos/sin tables expanded by cat, q and k x36 at t={t}"), p_iters, || {
+        for _ in 0..nl {
+            let cos2 = Tensor::cat(&[&cos, &cos], 2)?;
+            let sin2 = Tensor::cat(&[&sin.affine(-1., 0.)?, &sin], 2)?;
+            let _ = (Tensor::cat(&vec![cos2; nh], 1)?, Tensor::cat(&vec![sin2; nh], 1)?);
+            let cos2 = Tensor::cat(&[&cos, &cos], 2)?;
+            let sin2 = Tensor::cat(&[&sin.affine(-1., 0.)?, &sin], 2)?;
+            let _ = (Tensor::cat(&vec![cos2; nkv], 1)?, Tensor::cat(&vec![sin2; nkv], 1)?);
+        }
+        Ok::<_, candle_core::Error>(())
+    });
+    rep.bench(&device, "prefill glue", format!("  rope: swapped halves by cat, q and k x36 at t={t}"), p_iters, || {
+        for _ in 0..nl {
+            let _ = (
+                Tensor::cat(&[&qa.narrow(2, half, half)?, &qa.narrow(2, 0, half)?], 2)?,
+                Tensor::cat(&[&ka.narrow(2, half, half)?, &ka.narrow(2, 0, half)?], 2)?,
+            );
+        }
+        Ok::<_, candle_core::Error>(())
+    });
+    let cos2 = Tensor::cat(&[&cos, &cos], 2)?;
+    let sin2 = Tensor::cat(&[&sin.affine(-1., 0.)?, &sin], 2)?;
+    let cos_q = Tensor::cat(&vec![cos2; nh], 1)?;
+    let sin_q = Tensor::cat(&vec![sin2; nh], 1)?;
+    let swapped = Tensor::cat(&[&qa.narrow(2, half, half)?, &qa.narrow(2, 0, half)?], 2)?;
+    rep.bench(&device, "prefill glue", format!("  rope: two muls + add on q, contiguous x36 at t={t}"), p_iters, || {
+        for _ in 0..nl {
+            let _ = qa.mul(&cos_q)?.add(&swapped.mul(&sin_q)?)?;
+        }
+        Ok::<_, candle_core::Error>(())
+    });
+    let xa = Tensor::randn(0f32, 1f32, (t, d), &device)?;
+    rep.bench(&device, "prefill glue", format!("rms_norm [t, d] x36 at t={t}"), p_iters, || {
+        for l in &w.backbone.layers {
+            let _ = nn_ops::rms_norm(&xa, &l.attn_norm, 1e-6)?;
+        }
+        Ok::<_, candle_core::Error>(())
+    });
+    rep.bench(&device, "prefill glue", format!("residual add [t, d] x36 at t={t}"), p_iters, || {
+        for _ in 0..nl {
+            let _ = (&xa + &xa)?;
+        }
+        Ok::<_, candle_core::Error>(())
+    });
+    rep.bench(&device, "prefill glue", format!("q/k rms_norm on [t, heads, hd] x36 at t={t}"), p_iters, || {
+        for l in &w.backbone.layers {
+            let _ = (nn_ops::rms_norm(&qa, &l.attn_q_norm, 1e-6)?, nn_ops::rms_norm(&ka, &l.attn_k_norm, 1e-6)?);
+        }
+        Ok::<_, candle_core::Error>(())
+    });
+    rep.bench(&device, "prefill glue", format!("k to F16 + transpose contiguous [t, nkv, hd] x36 at t={t}"), p_iters, || {
+        for _ in 0..nl {
+            let _ = ka.to_dtype(DType::F16)?.transpose(0, 1)?.contiguous()?;
+        }
+        Ok::<_, candle_core::Error>(())
+    });
+    let bias = |rows: usize, out: usize| -> Result<(Tensor, Tensor, Tensor)> {
+        let b = Tensor::randn(0f32, 1f32, (out,), &device)?;
+        let x = Tensor::randn(0f32, 1f32, (rows, out), &device)?;
+        Ok((x.clone(), b.broadcast_as((rows, out))?.contiguous()?, b))
+    };
+    let (xg, bg, b) = bias(t, d)?;
+    let (xf, bf, _) = bias(t, ff)?;
+    rep.bench(&device, "prefill glue", format!("bias add [t, d]+[d], repeated, q/k/v/o x36 at t={t}"), p_iters, || {
+        for _ in 0..nl {
+            for _ in 0..4 {
+                let _ = xg.add(&bg)?;
+            }
+        }
+        Ok::<_, candle_core::Error>(())
+    });
+    rep.bench(&device, "prefill glue", format!("bias add [t, ff]+[ff], repeated, gate/up x36 at t={t}"), p_iters, || {
+        for _ in 0..nl {
+            for _ in 0..2 {
+                let _ = xf.add(&bf)?;
+            }
+        }
+        Ok::<_, candle_core::Error>(())
+    });
+    rep.bench(&device, "prefill glue", format!("bias repeat [d] to [t, d], q/k/v/o x36 at t={t}"), p_iters, || {
+        for _ in 0..nl {
+            for _ in 0..4 {
+                let _ = b.broadcast_as((t, d))?.contiguous()?;
+            }
+        }
+        Ok::<_, candle_core::Error>(())
+    });
+    rep.bench(&device, "prefill glue", format!("silu*up on [t, ff] x36 at t={t}"), p_iters, || {
+        for _ in 0..nl {
+            let _ = (&xf * &xf)?.silu()?;
+        }
+        Ok::<_, candle_core::Error>(())
+    });
+
     // [prefill split] the MM path over the same matrices at m=526
     let t = STEP_LENGTHS[1];
     let xt = Tensor::randn(0f32, 1f32, (t, d), &device)?;
     let xt_o = Tensor::randn(0f32, 1f32, (t, nh * hd), &device)?;
     let xt_ff = Tensor::randn(0f32, 1f32, (t, ff), &device)?;
-    let p_iters = 3;
-    let (_, p_qkvo) = rep.bench(&device, "prefill split", format!("q/k/v/o x36 at m={t}"), p_iters, || {
+    let p_qkvo = rep.bench(&device, "prefill split", format!("q/k/v/o x36 at m={t}"), p_iters, || {
         for l in &w.backbone.layers {
             let _ = (l.attn_q.w.forward(&xt)?, l.attn_k.w.forward(&xt)?, l.attn_v.w.forward(&xt)?, l.attn_output.w.forward(&xt_o)?);
         }
         Ok::<_, candle_core::Error>(())
     });
-    let (_, p_mlp) = rep.bench(&device, "prefill split", format!("gate/up/down x36 at m={t}"), p_iters, || {
+    let p_mlp = rep.bench(&device, "prefill split", format!("gate/up/down x36 at m={t}"), p_iters, || {
         for l in &w.backbone.layers {
             let _ = (l.ffn_gate.w.forward(&xt)?, l.ffn_up.w.forward(&xt)?, l.ffn_down.w.forward(&xt_ff)?);
         }
@@ -225,7 +360,7 @@ fn main() -> Result<()> {
         let xm = Tensor::randn(0f32, 1f32, (m, d), &device)?;
         let xm_o = Tensor::randn(0f32, 1f32, (m, nh * hd), &device)?;
         let xm_ff = Tensor::randn(0f32, 1f32, (m, ff), &device)?;
-        let (_, ms) = rep.bench(&device, "qmatmul batch sweep", format!("m={m:<2} all 7 matrices x36"), iters, || {
+        let ms = rep.bench(&device, "qmatmul batch sweep", format!("m={m:<2} all 7 matrices x36"), iters, || {
             for l in &w.backbone.layers {
                 let _ = (l.attn_q.w.forward(&xm)?, l.attn_k.w.forward(&xm)?, l.attn_v.w.forward(&xm)?, l.attn_output.w.forward(&xm_o)?);
                 let _ = (l.ffn_gate.w.forward(&xm)?, l.ffn_up.w.forward(&xm)?, l.ffn_down.w.forward(&xm_ff)?);
@@ -256,7 +391,7 @@ fn main() -> Result<()> {
 
     // [codec] the Acoustic Decoder on CODEC_FRAMES random frames
     let codes: Vec<i32> = (0..CODEC_FRAMES * n).map(|i| (i as i32 * 7919) % 1024).collect();
-    let (_, codec_ms) = rep.bench(&device, "codec", format!("decode {CODEC_FRAMES} frames (10 s audio)"), 3, || {
+    let codec_ms = rep.bench(&device, "codec", format!("decode {CODEC_FRAMES} frames (10 s audio)"), 3, || {
         w.decode_acoustic(&codes, CODEC_FRAMES).unwrap()
     });
     rep.rows.last_mut().unwrap().3 = format!("real-time factor {:.2}", codec_ms / 1e4);

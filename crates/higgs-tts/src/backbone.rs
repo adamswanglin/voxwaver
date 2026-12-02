@@ -165,14 +165,21 @@ impl RopeTable {
     }
 }
 
-/// NeoX rotation: pairs `(x[j], x[j + half])`, as Qwen3 applies it.
+/// NeoX rotation: pairs `(x[j], x[j + half])`, as Qwen3 applies it, written
+/// as `x * cos‖cos + swap(x) * −sin‖sin` so every op runs over contiguous
+/// rows instead of the strided halves (which each op would copy first).
+///
+/// The tables are repeated per head with `cat` rather than `broadcast_as`:
+/// a binary op over a stride-0 operand takes the strided Metal kernel, about
+/// ten times slower than the contiguous one over these shapes.
 fn rotate_half(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
     let half = x.dim(2)? / 2;
-    let x1 = x.narrow(2, 0, half)?;
-    let x2 = x.narrow(2, half, half)?;
-    let first = x1.broadcast_mul(cos)?.sub(&x2.broadcast_mul(sin)?)?;
-    let second = x2.broadcast_mul(cos)?.add(&x1.broadcast_mul(sin)?)?;
-    Ok(Tensor::cat(&[&first, &second], 2)?)
+    let heads = x.dim(1)?;
+    let cos = Tensor::cat(&[cos, cos], 2)?; // [t, 1, hd]
+    let sin = Tensor::cat(&[&sin.affine(-1., 0.)?, sin], 2)?; // [t, 1, hd]
+    let (cos, sin) = (Tensor::cat(&vec![cos; heads], 1)?, Tensor::cat(&vec![sin; heads], 1)?);
+    let swapped = Tensor::cat(&[&x.narrow(2, half, half)?, &x.narrow(2, 0, half)?], 2)?;
+    Ok(x.mul(&cos)?.add(&swapped.mul(&sin)?)?)
 }
 
 /// Round to the nearest bf16 value, like torch's `.to(torch.bfloat16)`
@@ -194,10 +201,13 @@ fn qmatmul(w: &QMatMul, x: &Tensor, path: MatmulPath) -> Result<Tensor> {
     }
 }
 
+/// `[rows, out] @ w^T + b`. The bias is repeated to the rows before the add:
+/// a broadcast add runs the strided Metal kernel, several times slower than
+/// the contiguous one plus this copy.
 fn linear(l: &Linear, x: &Tensor, path: MatmulPath) -> Result<Tensor> {
     let y = qmatmul(&l.w, x, path)?;
     match &l.b {
-        Some(b) => Ok(y.broadcast_add(b)?),
+        Some(b) => Ok(y.add(&b.broadcast_as(y.shape())?.contiguous()?)?),
         None => Ok(y),
     }
 }
@@ -448,11 +458,21 @@ impl Backbone {
         cache.push(layer_idx, k.to_dtype(DType::F16)?, v.to_dtype(DType::F16)?)?;
         let (k_all, v_all) = cache.read(layer_idx)?; // [nkv, Lk, hd] views
         let scale = 1.0 / (hd as f64).sqrt();
-        if t == 1 && fused && k_all.device().is_metal() {
-            // Fused vector kernel: GQA in-kernel, reading the cache in place.
-            let q = q.to_dtype(DType::F16)?.transpose(0, 1)?.unsqueeze(0)?; // [1, nh, 1, hd]
-            let out = nn_ops::sdpa(&q, &k_all.unsqueeze(0)?, &v_all.unsqueeze(0)?, None, false, scale as f32, 1.0)?;
-            let out = out.to_dtype(DType::F32)?.reshape((1, nh * hd))?;
+        if fused && k_all.device().is_metal() {
+            // Fused kernels read the cache in place with GQA in-kernel: the
+            // vector path for one query, the tiled path for a block, whose
+            // causality follows from the cache length it continues from.
+            let q = q.to_dtype(DType::F16)?.transpose(0, 1)?.unsqueeze(0)?; // [1, nh, t, hd], read through its strides
+            let out = nn_ops::sdpa(&q, &k_all.unsqueeze(0)?, &v_all.unsqueeze(0)?, None, t > 1, scale as f32, 1.0)?;
+            let out = out.to_dtype(DType::F32)?.squeeze(0)?; // [nh, t, hd]
+            let out = if t == 1 {
+                out.reshape((1, nh * hd))?
+            } else {
+                // Gathering the heads by `cat` runs one block copy per head;
+                // the equivalent transpose takes the slow strided kernel.
+                let heads: Vec<Tensor> = (0..nh).map(|h| -> Result<Tensor> { Ok(out.narrow(0, h, 1)?.squeeze(0)?) }).collect::<Result<Vec<_>>>()?;
+                Tensor::cat(&heads, 1)? // [t, nh, hd] -> [t, nh * hd]
+            };
             return linear(&layer.attn_output, &out, path);
         }
 
@@ -581,6 +601,126 @@ mod tests {
         assert_eq!(diff, 0.0);
         let diff = (v.to_dtype(DType::F32)? - want_v)?.abs()?.max_all()?.to_scalar::<f32>()?;
         assert_eq!(diff, 0.0);
+        Ok(())
+    }
+
+    /// The tiled fused kernel continuing a cache must reproduce the explicit
+    /// causal attention over the cache plus the new block.
+    #[test]
+    fn fused_sdpa_block_continues_the_cache_causally() -> Result<()> {
+        let Ok(device) = Device::new_metal(0) else {
+            eprintln!("skipping: no Metal device");
+            return Ok(());
+        };
+        let (nh, nkv, hd, start, t) = (32usize, 8, 128, 3, 5);
+        let scale = 1.0 / (hd as f64).sqrt();
+        let rand = |shape: (usize, usize, usize)| -> Result<Tensor> {
+            Ok(Tensor::randn(0f32, 1f32, shape, &device)?.to_dtype(DType::F16)?)
+        };
+        let cache = |x: Tensor| -> Result<Tensor> {
+            let full = Tensor::zeros((nkv, start + t, hd), DType::F16, &device)?;
+            full.slice_set(&x.transpose(0, 1)?.contiguous()?, 1, 0)?;
+            Ok(full.unsqueeze(0)?)
+        };
+        let k = cache(rand((start + t, nkv, hd))?)?;
+        let v = cache(rand((start + t, nkv, hd))?)?;
+        let q = rand((t, nh, hd))?.transpose(0, 1)?.unsqueeze(0)?; // [1, nh, t, hd]
+        let got = nn_ops::sdpa(&q, &k, &v, None, true, scale as f32, 1.0)?
+            .to_dtype(DType::F32)?
+            .squeeze(0)?
+            .transpose(0, 1)?
+            .reshape((t, nh * hd))?;
+
+        let expand = |x: &Tensor| -> Result<Tensor> {
+            let x = x.squeeze(0)?.to_dtype(DType::F32)?; // [nkv, start + t, hd]
+            Ok(x.unsqueeze(1)?.broadcast_as((nkv, nh / nkv, start + t, hd))?.reshape((nh, start + t, hd))?)
+        };
+        let qf = q.squeeze(0)?.to_dtype(DType::F32)?; // [nh, t, hd]
+        let scores = qf.matmul(&expand(&k)?.transpose(1, 2)?)?; // [nh, t, start + t]
+        let scores = (&scores * scale)?.broadcast_add(&causal_mask(t, start, &device)?.unsqueeze(0)?)?;
+        let want = nn_ops::softmax_last_dim(&scores)?.matmul(&expand(&v)?)?; // [nh, t, hd]
+        let want = want.transpose(0, 1)?.reshape((t, nh * hd))?;
+        let (g, w) = (got.to_vec2::<f32>()?, want.to_vec2::<f32>()?);
+        let top = w.iter().flatten().fold(0f32, |m, x| m.max(x.abs()));
+        let err = g.iter().zip(&w).flat_map(|(g, w)| g.iter().zip(w)).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+        eprintln!("sdpa block vs explicit: max abs {err:.3e} of scale {top:.2}");
+        assert!(err / top < 1e-2, "max abs {err:.3e} of scale {top:.2}");
+        Ok(())
+    }
+
+    /// Prefilling the prompt in two blocks through the tiled kernel must land
+    /// on the hidden states and logits of one prefill over the whole prompt.
+    #[test]
+    fn split_prefill_matches_the_one_shot_prefill() -> Result<()> {
+        let path = match std::env::var_os("HIGGS_GGUF") {
+            Some(p) => std::path::PathBuf::from(p),
+            None => std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../models/higgs-tts3-q4_k/higgs-v3-tts-q4_k.gguf"),
+        };
+        if !path.is_file() {
+            eprintln!("skipping: {} not found; set HIGGS_GGUF", path.display());
+            return Ok(());
+        }
+        let Ok(device) = Device::new_metal(0) else {
+            eprintln!("skipping: no Metal device");
+            return Ok(());
+        };
+        let w = crate::weights::load(&path, &device, &tts_common::NullSink)?;
+        let cfg = &w.config;
+        // [TTS][REF_TEXT] 你[REF_AUDIO] <frames of placeholders> [TEXT] 你[AUDIO]
+        let (frames, split) = (150, 100);
+        let mut prompt = vec![151667, 151680, 9707, 151679];
+        prompt.extend(std::iter::repeat(AUDIO_PLACEHOLDER).take(frames + cfg.n_codebooks - 1));
+        prompt.extend([151672, 9707, 13, 151670]);
+        let codes: Vec<i32> = (0..frames * cfg.n_codebooks).map(|i| (i as i32 * 7919) % 1024).collect();
+        let reference = ReferenceCodes { codes: &codes, frames };
+        let embeds = w.embed_prompt(&prompt, Some(reference))?;
+        let path = MatmulPath::Quantized;
+        let mut one = KvCache::new(cfg, prompt.len(), &device)?;
+        let whole = w.backbone.forward_hidden(cfg, &embeds, &mut one, path, true)?;
+        let mut two = KvCache::new(cfg, prompt.len(), &device)?;
+        let head = w.backbone.forward_hidden(cfg, &embeds.narrow(0, 0, split)?, &mut two, path, true)?;
+        let tail = w.backbone.forward_hidden(cfg, &embeds.narrow(0, split, prompt.len() - split)?, &mut two, path, true)?;
+        assert_eq!(two.len(), one.len());
+
+        // `last_logits` takes the last position's `[d_model]` hidden state.
+        let logits = |hidden: &Tensor| -> Result<Vec<Vec<f32>>> {
+            let last = hidden.narrow(0, hidden.dim(0)? - 1, 1)?.squeeze(0)?;
+            Ok(w.backbone.last_logits(cfg, &last, path)?.to_vec2::<f32>()?)
+        };
+        let (whole_logits, tail_logits) = (logits(&whole)?, logits(&tail)?);
+        let (whole, head, tail) = (whole.to_vec2::<f32>()?, head.to_vec2::<f32>()?, tail.to_vec2::<f32>()?);
+        let mut worst = 0f32;
+        for (x, y) in whole[..split].iter().zip(&head).chain(whole[split..].iter().zip(&tail)) {
+            let scale = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let err = x.iter().zip(y).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+            worst = worst.max(err / scale);
+        }
+        eprintln!("split prefill: worst hidden-state gap {worst:.2e} of scale");
+        assert!(worst < 0.05, "relative hidden-state gap {worst} exceeds 5%");
+        for c in 0..whole_logits.len() {
+            let pick = |row: &[f32]| row.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+            assert_eq!(pick(&whole_logits[c]), pick(&tail_logits[c]), "codebook {c}: greedy pick changes when the prefill is split");
+        }
+        Ok(())
+    }
+
+    /// The contiguous-row RoPE must be the NeoX rotation on the halved pairs.
+    #[test]
+    fn rope_matches_the_halved_pair_formula() -> Result<()> {
+        let (t, h, hd) = (5, 4, 16);
+        let half = hd / 2;
+        let x = Tensor::randn(0f32, 1f32, (t, h, hd), &Device::Cpu)?;
+        let cos = Tensor::randn(0f32, 1f32, (t, 1, half), &Device::Cpu)?;
+        let sin = Tensor::randn(0f32, 1f32, (t, 1, half), &Device::Cpu)?;
+        let x1 = x.narrow(2, 0, half)?;
+        let x2 = x.narrow(2, half, half)?;
+        let want = Tensor::cat(
+            &[&x1.broadcast_mul(&cos)?.sub(&x2.broadcast_mul(&sin)?)?, &x2.broadcast_mul(&cos)?.add(&x1.broadcast_mul(&sin)?)?],
+            2,
+        )?;
+        let got = rotate_half(&x, &cos, &sin)?;
+        let (w, g) = (want.to_vec3::<f32>()?, got.to_vec3::<f32>()?);
+        assert_eq!(w, g, "bitwise");
         Ok(())
     }
 

@@ -87,10 +87,11 @@ cargo run -p higgs-tts --features metal --release --example perf_probe -- \
 
 | Scenario | Time | Notes |
 | --- | --- | --- |
-| Decode step, cache length 286 / 526 / 1086 | 30 / 31 / 33 ms | flat in the cache length: the fused `sdpa` vector kernel reads the F16 KV cache in place, so a step is the weight reads plus launch overhead. Explicit attention over a copy-grown cache took 193 / 327 / 654 ms |
+| Decode step, cache length 286 / 526 / 1086 | 27 / 28 / 30 ms | flat in the cache length: the fused `sdpa` vector kernel reads the F16 KV cache in place, so a step is the weight reads plus launch overhead. Explicit attention over a copy-grown cache took 193 / 327 / 654 ms |
 | Appending one position to the KV cache (k, v × 36 layers) | 0.1–0.3 ms | `slice_set` into preallocated `[kv heads, max_ctx, dim]` buffers |
 | Weight reads per step (7 QMatMul × 36 layers) | 25 ms | q/k/v/o 78 GB/s, gate/up/down 81 GB/s of 120 GB/s peak; the floor for a decode step |
 | Fused-attention floor (`sdpa` × 36) at L = 307 / 547 / 1107 | 0.8 / 1.3 / 3.4 ms | the attention block itself, now what the step runs |
-| Prefill, 526 positions | 3.7 s | MM path 2.09 s (2.17 TFLOPS); attention glue 0.7 s |
+| Prefill, 286 / 526 / 1086 positions | 1.03 / 1.92 / 3.91 s | MM path 1.70 s (2.67 TFLOPS), tiled `sdpa` over the cache views 0.05 s (causal in-kernel, so no mask tensor), RoPE 0.06 s, bias adds 0.1 s, silu·up 0.03 s, norms and cache copies 0.05 s. The explicit attention took 0.7 s of a 3.7–4.3 s prefill |
+| Binary op with a broadcast operand, [540, 32, 128] × [540, 1, 128] | 2.45 ms | 14× the contiguous kernel (0.18 ms): it runs the strided Metal kernel, so RoPE tables and biases are repeated per row (`cat` / block copy, 0.2 ms) before a contiguous op |
 | QMatMul MM path, 2–32 input rows | ~123 ms per step | flat: the kernel works in 32-row tiles, so batching only pays from ~4 sequences up (m = 7 → 2.6×, m = 14 → 5× per sequence) |
 | Acoustic Decoder, 10 s of audio | 2.3 s | real-time factor 0.23 |
