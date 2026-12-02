@@ -115,8 +115,13 @@ fn main() -> Result<()> {
     let iters: usize = args.get(3).map(|s| s.parse()).transpose()?.unwrap_or(20);
     let device = select_device(args.get(4).map(String::as_str).unwrap_or("auto"))?;
     let t0 = Instant::now();
-    let w = weights::load(&gguf, &device, &NullSink)?;
-    println!("device {device:?}, iters {iters}, model loaded in {:.1} s", t0.elapsed().as_secs_f64());
+    let mut w = weights::load(&gguf, &device, &NullSink)?;
+    w.fused_attention = std::env::var("PERF_EXPLICIT").is_err();
+    println!(
+        "device {device:?}, iters {iters}, {} step attention, model loaded in {:.1} s",
+        if w.fused_attention { "fused" } else { "explicit" },
+        t0.elapsed().as_secs_f64()
+    );
     let tok = HiggsTokenizer::load(&tok_path)?;
     let cfg = &w.config;
     let (nh, nkv, hd, d, n, ff, nl) =
@@ -132,6 +137,14 @@ fn main() -> Result<()> {
         rep.add("prefill", format!("{positions} positions, single run"), prefill_ms, String::new());
         rep.bench(&device, "step", format!("L={len}"), iters, || {
             w.step(&step_codes, &mut cache).unwrap()
+        });
+        let k = Tensor::randn(0f32, 1f32, (len, nkv, hd), &device)?.to_dtype(DType::F16)?;
+        let v = Tensor::randn(0f32, 1f32, (len, nkv, hd), &device)?.to_dtype(DType::F16)?;
+        rep.bench(&device, "step glue", format!("transpose+contiguous k,v x36 at L={len}"), iters, || {
+            for _ in 0..nl {
+                let _ = (k.transpose(0, 1)?.contiguous()?, v.transpose(0, 1)?.contiguous()?);
+            }
+            Ok::<_, candle_core::Error>(())
         });
         caches.push(cache);
     }

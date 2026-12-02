@@ -675,6 +675,9 @@ pub struct Weights {
     pub device: Device,
     pub backbone: Backbone,
     pub codec: Codec,
+    /// Run single-step attention through the fused kernel where the device
+    /// has one (Metal); `false` forces the explicit path for parity checks.
+    pub fused_attention: bool,
 }
 
 pub struct Backbone {
@@ -1143,7 +1146,7 @@ pub fn load(path: &Path, device: &Device, sink: &dyn ProgressSink) -> Result<Wei
     if !parts.map.is_empty() {
         bail!("tensors loaded but never placed: {:?}", parts.map.keys().collect::<Vec<_>>());
     }
-    Ok(Weights { config, device: device.clone(), backbone, codec })
+    Ok(Weights { config, device: device.clone(), backbone, codec, fused_attention: true })
 }
 
 #[cfg(test)]

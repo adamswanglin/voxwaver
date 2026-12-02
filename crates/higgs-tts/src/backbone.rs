@@ -9,7 +9,9 @@
 //! Activations run in F32: candle's quantized matmul kernels accept F32
 //! input on both CPU and Metal (Metal asserts on F16), so an F16 activation
 //! path would not run on the GPU. The KV cache stores F16 like the
-//! reference implementation's cache.
+//! reference implementation's cache; on Metal a single step attends over
+//! it with the fused `sdpa` vector kernel (GQA in-kernel), while prefill
+//! and CPU expand the KV heads explicitly.
 //!
 //! The RoPE cos/sin table is rounded to bf16 precision to match the bf16
 //! arithmetic the model saw in training.
@@ -206,7 +208,7 @@ impl Weights {
         path: MatmulPath,
     ) -> Result<Tensor> {
         let embeds = self.embed_prompt(prompt, reference)?;
-        let hidden = self.backbone.forward(&self.config, &embeds, cache, path)?;
+        let hidden = self.backbone.forward(&self.config, &embeds, cache, path, self.fused_attention)?;
         self.backbone.last_logits(&self.config, &hidden, path)
     }
 
@@ -218,7 +220,7 @@ impl Weights {
 
     pub fn step_with_path(&self, codes: &[i32], cache: &mut KvCache, path: MatmulPath) -> Result<Tensor> {
         let embeds = self.fused_embeddings(&[codes])?; // [1, D]
-        let hidden = self.backbone.forward(&self.config, &embeds, cache, path)?;
+        let hidden = self.backbone.forward(&self.config, &embeds, cache, path, self.fused_attention)?;
         self.backbone.last_logits(&self.config, &hidden, path)
     }
 
@@ -347,7 +349,7 @@ impl Weights {
         let t = embeds.dim(0)?;
         ensure!(t <= cfg.max_pos, "prompt of {t} positions exceeds the model context");
         let mut cache = KvCache::new(cfg, t, &self.device)?;
-        let hidden = self.backbone.forward_hidden(cfg, &embeds, &mut cache, path)?;
+        let hidden = self.backbone.forward_hidden(cfg, &embeds, &mut cache, path, self.fused_attention)?;
 
         let x = nn_ops::rms_norm(&hidden, &self.backbone.output_norm, cfg.rms_norm_eps as f32)?;
         let logits = qmatmul(&self.backbone.fused_head, &x, path)?; // [t, n * vocab]
@@ -369,15 +371,15 @@ impl Weights {
 impl Backbone {
     /// Run `T` positions through the layers, appending them to `cache`, and
     /// return the last position's hidden state `[d_model]`.
-    fn forward(&self, cfg: &HiggsConfig, embeds: &Tensor, cache: &mut KvCache, path: MatmulPath) -> Result<Tensor> {
+    fn forward(&self, cfg: &HiggsConfig, embeds: &Tensor, cache: &mut KvCache, path: MatmulPath, fused: bool) -> Result<Tensor> {
         let t = embeds.dim(0)?;
-        let hidden = self.forward_hidden(cfg, embeds, cache, path)?;
+        let hidden = self.forward_hidden(cfg, embeds, cache, path, fused)?;
         Ok(hidden.narrow(0, t - 1, 1)?.squeeze(0)?)
     }
 
     /// Like [`Backbone::forward`], but returns every position's hidden state
     /// `[t, d_model]` (the teacher-forcing check needs all of them).
-    fn forward_hidden(&self, cfg: &HiggsConfig, embeds: &Tensor, cache: &mut KvCache, path: MatmulPath) -> Result<Tensor> {
+    fn forward_hidden(&self, cfg: &HiggsConfig, embeds: &Tensor, cache: &mut KvCache, path: MatmulPath, fused: bool) -> Result<Tensor> {
         let t = embeds.dim(0)?;
         ensure!(t > 0, "no positions to run");
         ensure!(
@@ -393,7 +395,7 @@ impl Backbone {
         let mut x = embeds.clone();
         for (i, layer) in self.layers.iter().enumerate() {
             let normed = nn_ops::rms_norm(&x, &layer.attn_norm, eps)?;
-            let attn = self.attend(cfg, layer, &normed, cache, i, start, mask.as_ref(), path)?;
+            let attn = self.attend(cfg, layer, &normed, cache, i, start, mask.as_ref(), path, fused)?;
             x = x.add(&attn)?;
             let normed = nn_ops::rms_norm(&x, &layer.ffn_norm, eps)?;
             let gate = linear(&layer.ffn_gate, &normed, path)?;
@@ -416,6 +418,7 @@ impl Backbone {
         start: usize,
         mask: Option<&Tensor>,
         path: MatmulPath,
+        fused: bool,
     ) -> Result<Tensor> {
         let (hd, nh, nkv) = (cfg.head_dim, cfg.n_heads, cfg.n_kv_heads);
         let eps = cfg.rms_norm_eps as f32;
@@ -430,13 +433,24 @@ impl Backbone {
 
         cache.push(layer_idx, k.to_dtype(DType::F16)?, v.to_dtype(DType::F16)?)?;
         let (k_all, v_all) = cache.read(layer_idx)?;
+        let scale = 1.0 / (hd as f64).sqrt();
+        if t == 1 && fused && k_all.device().is_metal() {
+            // Fused vector kernel: GQA in-kernel over the F16 cache, no
+            // head expansion or transposes.
+            let q = q.to_dtype(DType::F16)?.transpose(0, 1)?.unsqueeze(0)?; // [1, nh, 1, hd]
+            let k4 = k_all.transpose(0, 1)?.contiguous()?.unsqueeze(0)?; // [1, nkv, Lk, hd]
+            let v4 = v_all.transpose(0, 1)?.contiguous()?.unsqueeze(0)?;
+            let out = nn_ops::sdpa(&q, &k4, &v4, None, false, scale as f32, 1.0)?;
+            let out = out.to_dtype(DType::F32)?.reshape((1, nh * hd))?;
+            return linear(&layer.attn_output, &out, path);
+        }
+
         let k_all = expand_kv(&k_all.to_dtype(DType::F32)?, nh)?; // [nh, Lk, hd]
         let v_all = expand_kv(&v_all.to_dtype(DType::F32)?, nh)?;
 
         let q = q.transpose(0, 1)?.contiguous()?; // [nh, t, hd]
         let k_t = k_all.transpose(1, 2)?.contiguous()?; // [nh, hd, Lk]
         let scores = q.matmul(&k_t)?; // [nh, t, Lk]
-        let scale = 1.0 / (hd as f64).sqrt();
         let scores = (&scores * scale)?;
         let scores = match mask {
             Some(mask) => scores.broadcast_add(&mask.unsqueeze(0)?)?,
@@ -527,5 +541,36 @@ mod tests {
         assert_eq!(rows[0], rows[1]);
         assert_eq!(rows[2], rows[3]);
         assert_ne!(rows[0], rows[2]);
+    }
+
+    /// The fused vector kernel over an F16 cache must reproduce the explicit
+    /// GQA attention (consecutive head groups) in F32.
+    #[test]
+    fn fused_sdpa_matches_explicit_gqa() -> Result<()> {
+        let Ok(device) = Device::new_metal(0) else {
+            eprintln!("skipping: no Metal device");
+            return Ok(());
+        };
+        let (nh, nkv, hd, l) = (32usize, 8, 128, 11);
+        let scale = 1.0 / (hd as f64).sqrt();
+        let q = Tensor::randn(0f32, 1f32, (1, nh, hd), &device).unwrap().to_dtype(DType::F16).unwrap().transpose(0, 1).unwrap().unsqueeze(0).unwrap();
+        let k = Tensor::randn(0f32, 1f32, (l, nkv, hd), &device).unwrap().to_dtype(DType::F16).unwrap().transpose(0, 1).unwrap().contiguous().unwrap().unsqueeze(0).unwrap();
+        let v = Tensor::randn(0f32, 1f32, (l, nkv, hd), &device).unwrap().to_dtype(DType::F16).unwrap().transpose(0, 1).unwrap().contiguous().unwrap().unsqueeze(0).unwrap();
+        let got = nn_ops::sdpa(&q, &k, &v, None, false, scale as f32, 1.0).unwrap().to_dtype(DType::F32).unwrap().reshape((1, nh * hd)).unwrap();
+
+        let expand = |t: &Tensor| -> Result<Tensor> {
+            let t = t.squeeze(0)?.to_dtype(DType::F32)?;
+            Ok(t.unsqueeze(1)?.broadcast_as((nkv, nh / nkv, l, hd))?.reshape((nh, l, hd))?)
+        };
+        let qf = q.squeeze(0)?.squeeze(1)?.to_dtype(DType::F32)?; // [nh, hd]
+        let scores = qf.unsqueeze(1)?.matmul(&expand(&k)?.transpose(1, 2)?)?; // [nh, 1, l]
+        let probs = nn_ops::softmax_last_dim(&(scores * scale)?)?;
+        let want = probs.matmul(&expand(&v)?)?.squeeze(1)?.reshape((1, nh * hd))?;
+        let (g, w) = (got.to_vec2::<f32>().unwrap(), want.to_vec2::<f32>().unwrap());
+        let top = w[0].iter().fold(0f32, |m, x| m.max(x.abs()));
+        let err = g[0].iter().zip(&w[0]).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+        eprintln!("sdpa vs explicit: max abs {err:.3e} of scale {top:.2}");
+        assert!(err / top < 1e-2, "max abs {err:.3e} of scale {top:.2}");
+        Ok(())
     }
 }

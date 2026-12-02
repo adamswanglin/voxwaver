@@ -171,6 +171,55 @@ fn dequantized_matmuls_track_the_quantized_path() {
     assert_eq!(flips, 0, "greedy picks change under dequantization");
 }
 
+/// Metal decodes single steps through the fused attention kernel (F16 q/K/V,
+/// GQA in-kernel); CPU keeps the explicit path. Both must agree on every
+/// greedy pick, with a gap small against the logit scale.
+#[test]
+fn fused_step_attention_tracks_the_explicit_path() {
+    let Some(path) = model_path() else { return };
+    let Ok(device) = Device::new_metal(0) else {
+        eprintln!("skipping: no Metal device");
+        return;
+    };
+    let mut weights = load(&path, &device, &NullSink).unwrap();
+
+    let frames = 3;
+    let prompt = reference_prompt(frames);
+    let reference = ReferenceCodes { codes: &codes(frames, 9), frames };
+    let max_ctx = prompt.len() + 4;
+    let mut run = |fused: bool| -> Vec<Vec<Vec<f32>>> {
+        weights.fused_attention = fused;
+        let mut cache = KvCache::new(&weights.config, max_ctx, &device).unwrap();
+        let mut logits = weights.prefill(&prompt, Some(reference), &mut cache).unwrap();
+        let mut rows = vec![logits.to_vec2::<f32>().unwrap()];
+        for step in 0..4 {
+            let frame = codes(1, 100 + step as u64);
+            logits = weights.step(&frame, &mut cache).unwrap();
+            rows.push(logits.to_vec2::<f32>().unwrap());
+        }
+        rows
+    };
+    let explicit = run(false);
+    let fused = run(true);
+
+    let mut worst_rel = 0f32;
+    let mut flips = 0;
+    for (step, (e, g)) in explicit.iter().zip(&fused).enumerate() {
+        for c in 0..e.len() {
+            let scale = e[c].iter().fold(0f32, |m, v| m.max(v.abs()));
+            let err = e[c].iter().zip(&g[c]).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+            worst_rel = worst_rel.max(err / scale);
+            if argmax(&e[c]) != argmax(&g[c]) {
+                flips += 1;
+                eprintln!("step {step} codebook {c}: greedy {} vs {}", argmax(&e[c]), argmax(&g[c]));
+            }
+        }
+    }
+    eprintln!("fused attention: worst gap {worst_rel:.4} of scale, greedy flips {flips}");
+    assert!(worst_rel < 0.05, "relative logit gap {worst_rel} exceeds 5%");
+    assert_eq!(flips, 0, "greedy picks change under the fused attention kernel");
+}
+
 fn argmax(row: &[f32]) -> usize {
     let mut best = 0;
     for (i, &v) in row.iter().enumerate() {

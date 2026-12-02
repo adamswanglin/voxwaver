@@ -77,7 +77,8 @@ app — no sidecar process.
 ## Higgs TTS 3 Performance
 
 Reproduce with the probe (numbers below: M4 base, 16 GB, Metal, Q4_K GGUF,
-2026-12-02, GPU otherwise idle):
+2026-12-02, GPU otherwise idle; `PERF_EXPLICIT=1` switches the decode step
+back to the explicit attention path):
 
 ```
 cargo run -p higgs-tts --features metal --release --example perf_probe -- \
@@ -86,9 +87,10 @@ cargo run -p higgs-tts --features metal --release --example perf_probe -- \
 
 | Scenario | Time | Notes |
 | --- | --- | --- |
-| Decode step, cache length 286 / 526 / 1086 | 193 / 327 / 654 ms | ≈ 56 ms + 0.49 ms × L: the attention glue dominates and grows with the cache |
+| Decode step, cache length 286 / 526 / 1086 | 51 / 70 / 115 ms | fused `sdpa` vector kernel over the F16 cache; the explicit path took 193 / 327 / 654 ms (3.6–5.7× faster in back-to-back runs) |
+| KV cache copies per step (k, v × 36 layers) at L = 286 / 526 / 1086 | 18 / 34 / 77 ms | the `transpose + contiguous()` the fused kernel needs on the `[L, kv heads, dim]` cache: the generic strided copy runs at a few GB/s, and is now what makes the step grow with L |
 | Weight reads per step (7 QMatMul × 36 layers) | 25 ms | q/k/v/o 78 GB/s, gate/up/down 81 GB/s of 120 GB/s peak; the floor for a decode step |
-| Fused-attention floor (`sdpa` × 36) at L = 307 / 547 / 1107 | 0.8 / 1.3 / 3.4 ms | what the attention block costs once the KV expansion and transposes are gone |
+| Fused-attention floor (`sdpa` × 36) at L = 307 / 547 / 1107 | 0.8 / 1.3 / 3.4 ms | the attention block itself, now what the step runs |
 | Prefill, 526 positions | 3.7 s | MM path 2.09 s (2.17 TFLOPS); attention glue 0.7 s |
 | QMatMul MM path, 2–32 input rows | ~123 ms per step | flat: the kernel works in 32-row tiles, so batching only pays from ~4 sequences up (m = 7 → 2.6×, m = 14 → 5× per sequence) |
 | Acoustic Decoder, 10 s of audio | 2.3 s | real-time factor 0.23 |
