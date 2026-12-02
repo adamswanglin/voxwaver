@@ -86,12 +86,14 @@ fn probe_matmul(label: &str, w: &candle_core::quantized::QMatMul, inn: usize, m:
     let x = rand_tensor(device, &[m, inn], rng)?;
     let w_ref = reference_weight(w)?;
     let want = x.to_device(&Device::Cpu)?.matmul(&w_ref.t()?)?;
-    let variants = [("quantized kernel", w.forward(&x), "forward"), ("via f16", w.forward_via_f16(&x), "forward_via_f16")];
+    let variants = [("quantized kernel", false), ("via f16", true)];
     let mut ok = true;
-    for (name, res, _) in variants {
+    for (name, via_f16) in variants {
+        let run = || if via_f16 { w.forward_via_f16(&x) } else { w.forward(&x) };
+        std::hint::black_box(run())?;
         sync(device)?;
         let t0 = Instant::now();
-        let got = res?;
+        let got = run()?;
         sync(device)?;
         let dt = t0.elapsed();
         let (abs, rel) = error(&got, &want)?;
