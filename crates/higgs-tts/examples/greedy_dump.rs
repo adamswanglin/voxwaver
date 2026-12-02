@@ -7,6 +7,7 @@
 
 use anyhow::{Context, Result};
 use higgs_tts::backbone::ReferenceCodes;
+use higgs_tts::config::HiggsConfig;
 use higgs_tts::device::select_device;
 use higgs_tts::generate::SampleParams;
 use higgs_tts::prompt::{build_prompt, Reference};
@@ -18,7 +19,7 @@ use tts_common::{CancelFlag, NullSink};
 const REF_FRAMES: usize = 40;
 
 fn reference_codes(frames: usize) -> Vec<i32> {
-    let n = 8;
+    let n = HiggsConfig::default().n_codebooks;
     let mut state = 0x5eedu64;
     (0..frames * n)
         .map(|_| {
@@ -41,16 +42,16 @@ fn main() -> Result<()> {
     // GREEDY_NO_REF=1 drops the Reference Audio block for a text-only prompt.
     let with_ref = std::env::var_os("GREEDY_NO_REF").is_none();
     let codes = reference_codes(REF_FRAMES);
-    let reference = match with_ref {
-        true => Reference { transcript: Some("参考音频的文本。"), audio_slots: Some(REF_FRAMES + 8 - 1) },
+    let n = HiggsConfig::default().n_codebooks;
+    let block = match with_ref {
+        true => Reference { transcript: Some("参考音频的文本。"), audio_slots: Some(REF_FRAMES + n - 1) },
         false => Reference::default(),
     };
-    let prompt = build_prompt(&tok, "这是一段用于对拍的文本，固定不变。", reference)?;
+    let prompt = build_prompt(&tok, "这是一段用于对拍的文本，固定不变。", block)?;
     let params = SampleParams { temperature: 0.0, max_new_tokens: frames, seed: 0, ..SampleParams::default() };
     let t0 = std::time::Instant::now();
     let reference = with_ref.then(|| ReferenceCodes { codes: &codes, frames: REF_FRAMES });
     let generated = w.generate(&prompt, reference, &params, &CancelFlag::new(), &NullSink)?;
-    let n = w.config.n_codebooks;
     eprintln!("{} frames in {:.1} s", generated.frames, t0.elapsed().as_secs_f64());
     for row in generated.codes.chunks_exact(n) {
         println!("{}", row.iter().map(i32::to_string).collect::<Vec<_>>().join(" "));

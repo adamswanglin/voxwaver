@@ -4,11 +4,14 @@
 //! cargo run -p higgs-tts --features metal --release --example perf_probe -- \
 //!     <model.gguf> <tokenizer.json> [iters=20] [cpu|metal|cuda|auto]
 //!
-//! Sections: the decode step at three cache lengths, the weight reads that
-//! bound it, the fused-attention floor, the prefill split, a QMatMul sweep
-//! over the batch size and the Acoustic Decoder. Each section is warmed up
-//! once and timed over `iters` runs with a single device sync at the end, so
-//! the numbers are device time rather than launch latency.
+//! Sections: the decode step at three cache lengths and its in-place cache
+//! append, the weight reads that bound it, the fused-attention floor,
+//! prefill at three lengths, the tiled prefill attention and the elementwise
+//! work around the matmuls, the prefill split, a QMatMul sweep over the
+//! batch size and the Acoustic Decoder. Each section is warmed up once and
+//! timed over `iters` runs with a single device sync at the end, so the
+//! numbers are device time rather than launch latency. `PERF_EXPLICIT=1`
+//! runs the explicit attention path instead of the fused kernels.
 
 use anyhow::{Context, Result};
 use candle_core::{DType, Device, Module, Tensor};
@@ -29,7 +32,7 @@ const CODEC_FRAMES: usize = 250;
 fn sync(device: &Device) -> candle_core::Result<()> {
     match device {
         #[cfg(feature = "metal")]
-        Device::Metal(d) => d.flush_and_wait_current().map_err(candle_core::Error::from),
+        Device::Metal(d) => d.flush_and_wait_current(),
         other => other.synchronize(),
     }
 }

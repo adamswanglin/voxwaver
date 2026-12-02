@@ -675,8 +675,9 @@ pub struct Weights {
     pub device: Device,
     pub backbone: Backbone,
     pub codec: Codec,
-    /// Run single-step attention through the fused kernel where the device
-    /// has one (Metal); `false` forces the explicit path for parity checks.
+    /// Run attention through the fused kernels where the device has them
+    /// (Metal: the vector kernel for a step, the tiled one for a prefill
+    /// block); `false` forces the explicit path for parity checks.
     pub fused_attention: bool,
 }
 

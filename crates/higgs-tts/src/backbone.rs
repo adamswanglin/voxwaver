@@ -9,9 +9,9 @@
 //! Activations run in F32: candle's quantized matmul kernels accept F32
 //! input on both CPU and Metal (Metal asserts on F16), so an F16 activation
 //! path would not run on the GPU. The KV cache stores F16 like the
-//! reference implementation's cache; on Metal a single step attends over
-//! it with the fused `sdpa` vector kernel (GQA in-kernel), while prefill
-//! and CPU expand the KV heads explicitly.
+//! reference implementation's cache; on Metal a step and a prefill block
+//! both attend over it with the fused `sdpa` kernels (GQA in-kernel), while
+//! CPU and the explicit parity path expand the KV heads.
 //!
 //! The RoPE cos/sin table is rounded to bf16 precision to match the bf16
 //! arithmetic the model saw in training.
@@ -121,8 +121,8 @@ impl KvCache {
         Ok(())
     }
 
-    /// The `len` positions cached so far, as `[kv heads, len, head dim]`
-    /// views into the layer's buffers.
+    /// The positions written so far (`len` plus the block being run), as
+    /// `[kv heads, written, head dim]` views into the layer's buffers.
     fn read(&self, layer: usize) -> Result<(Tensor, Tensor)> {
         let k = self.keys[layer].as_ref().expect("layer written before read");
         let v = self.values[layer].as_ref().expect("layer written before read");
@@ -413,7 +413,8 @@ impl Backbone {
             cache.max_ctx
         );
         let start = cache.len;
-        let mask = if t > 1 { Some(causal_mask(t, start, embeds.device())?) } else { None };
+        let fused = fused && embeds.device().is_metal();
+        let mask = if t > 1 && !fused { Some(causal_mask(t, start, embeds.device())?) } else { None };
         let eps = cfg.rms_norm_eps as f32;
 
         let mut x = embeds.clone();
@@ -458,7 +459,7 @@ impl Backbone {
         cache.push(layer_idx, k.to_dtype(DType::F16)?, v.to_dtype(DType::F16)?)?;
         let (k_all, v_all) = cache.read(layer_idx)?; // [nkv, Lk, hd] views
         let scale = 1.0 / (hd as f64).sqrt();
-        if fused && k_all.device().is_metal() {
+        if fused {
             // Fused kernels read the cache in place with GQA in-kernel: the
             // vector path for one query, the tiled path for a block, whose
             // causality follows from the cache length it continues from.
@@ -669,7 +670,7 @@ mod tests {
         // [TTS][REF_TEXT] 你[REF_AUDIO] <frames of placeholders> [TEXT] 你[AUDIO]
         let (frames, split) = (150, 100);
         let mut prompt = vec![151667, 151680, 9707, 151679];
-        prompt.extend(std::iter::repeat(AUDIO_PLACEHOLDER).take(frames + cfg.n_codebooks - 1));
+        prompt.extend(std::iter::repeat_n(AUDIO_PLACEHOLDER, frames + cfg.n_codebooks - 1));
         prompt.extend([151672, 9707, 13, 151670]);
         let codes: Vec<i32> = (0..frames * cfg.n_codebooks).map(|i| (i as i32 * 7919) % 1024).collect();
         let reference = ReferenceCodes { codes: &codes, frames };
@@ -697,6 +698,10 @@ mod tests {
         }
         eprintln!("split prefill: worst hidden-state gap {worst:.2e} of scale");
         assert!(worst < 0.05, "relative hidden-state gap {worst} exceeds 5%");
+        let scale = whole_logits.iter().flatten().fold(0f32, |m, x| m.max(x.abs()));
+        let err = whole_logits.iter().zip(&tail_logits).flat_map(|(a, b)| a.iter().zip(b)).fold(0f32, |e, (x, y)| e.max((x - y).abs()));
+        eprintln!("split prefill: logits max abs {err:.2e} of scale {scale:.1}");
+        assert!(err / scale < 0.05, "relative logits gap {} exceeds 5%", err / scale);
         for c in 0..whole_logits.len() {
             let pick = |row: &[f32]| row.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
             assert_eq!(pick(&whole_logits[c]), pick(&tail_logits[c]), "codebook {c}: greedy pick changes when the prefill is split");

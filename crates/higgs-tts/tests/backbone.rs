@@ -6,7 +6,7 @@ use candle_core::Device;
 use higgs_tts::config::HiggsConfig;
 use higgs_tts::weights::load;
 use higgs_tts::{KvCache, MatmulPath, ReferenceCodes};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tts_common::NullSink;
 
 fn model_path() -> Option<PathBuf> {
@@ -49,7 +49,7 @@ fn text_prompt() -> Vec<i32> {
 fn reference_prompt(frames: usize) -> Vec<i32> {
     let n = HiggsConfig::default().n_codebooks;
     let mut ids = vec![TTS, REF_TEXT, 9707, REF_AUDIO];
-    ids.extend(std::iter::repeat(-100).take(frames + n - 1));
+    ids.extend(std::iter::repeat_n(-100, frames + n - 1));
     ids.extend([TEXT, 9707, 13, AUDIO]);
     ids
 }
@@ -171,37 +171,25 @@ fn dequantized_matmuls_track_the_quantized_path() {
     assert_eq!(flips, 0, "greedy picks change under dequantization");
 }
 
-/// Metal decodes single steps through the fused attention kernel (F16 q/K/V,
-/// GQA in-kernel); CPU keeps the explicit path. Both must agree on every
-/// greedy pick, with a gap small against the logit scale.
-#[test]
-fn fused_step_attention_tracks_the_explicit_path() {
-    let Some(path) = model_path() else { return };
-    let Ok(device) = Device::new_metal(0) else {
-        eprintln!("skipping: no Metal device");
-        return;
-    };
-    let mut weights = load(&path, &device, &NullSink).unwrap();
-
-    let frames = 3;
-    let prompt = reference_prompt(frames);
-    let reference = ReferenceCodes { codes: &codes(frames, 9), frames };
-    let max_ctx = prompt.len() + 4;
+/// Prefill `prompt` then take `steps` steps on `device`, once through the
+/// fused attention kernels and once through the explicit path; returns the
+/// worst logit gap relative to the logit scale and the number of changed
+/// greedy picks.
+fn fused_vs_explicit(path: &Path, device: &Device, prompt: &[i32], reference: Option<ReferenceCodes<'_>>, steps: usize) -> (f32, usize) {
+    let mut weights = load(path, device, &NullSink).unwrap();
     let mut run = |fused: bool| -> Vec<Vec<Vec<f32>>> {
         weights.fused_attention = fused;
-        let mut cache = KvCache::new(&weights.config, max_ctx, &device).unwrap();
-        let mut logits = weights.prefill(&prompt, Some(reference), &mut cache).unwrap();
+        let mut cache = KvCache::new(&weights.config, prompt.len() + steps, device).unwrap();
+        let mut logits = weights.prefill(prompt, reference, &mut cache).unwrap();
         let mut rows = vec![logits.to_vec2::<f32>().unwrap()];
-        for step in 0..4 {
+        for step in 0..steps {
             let frame = codes(1, 100 + step as u64);
             logits = weights.step(&frame, &mut cache).unwrap();
             rows.push(logits.to_vec2::<f32>().unwrap());
         }
         rows
     };
-    let explicit = run(false);
-    let fused = run(true);
-
+    let (explicit, fused) = (run(false), run(true));
     let mut worst_rel = 0f32;
     let mut flips = 0;
     for (step, (e, g)) in explicit.iter().zip(&fused).enumerate() {
@@ -215,9 +203,45 @@ fn fused_step_attention_tracks_the_explicit_path() {
             }
         }
     }
-    eprintln!("fused attention: worst gap {worst_rel:.4} of scale, greedy flips {flips}");
-    assert!(worst_rel < 0.05, "relative logit gap {worst_rel} exceeds 5%");
-    assert_eq!(flips, 0, "greedy picks change under the fused attention kernel");
+    eprintln!("fused vs explicit attention: worst gap {worst_rel:.4} of scale, greedy flips {flips}");
+    (worst_rel, flips)
+}
+
+fn assert_tracks_the_explicit_path(gap: (f32, usize)) {
+    assert!(gap.0 < 0.05, "relative logit gap {} exceeds 5%", gap.0);
+    assert_eq!(gap.1, 0, "greedy picks change under the fused attention kernels");
+}
+
+/// Metal runs a prefill block through the tiled kernel and each step through
+/// the vector kernel (F16 q/K/V, GQA in-kernel); both must agree with the
+/// explicit path on every greedy pick, with a gap small against the logit
+/// scale.
+#[test]
+fn fused_step_attention_tracks_the_explicit_path() {
+    let Some(path) = model_path() else { return };
+    let Ok(device) = Device::new_metal(0) else {
+        eprintln!("skipping: no Metal device");
+        return;
+    };
+    let frames = 3;
+    let prompt = reference_prompt(frames);
+    let reference = ReferenceCodes { codes: &codes(frames, 9), frames };
+    assert_tracks_the_explicit_path(fused_vs_explicit(&path, &device, &prompt, Some(reference), 4));
+}
+
+/// A text-only prompt has no Reference Audio block, so the prefill block is
+/// a longer run of text positions through the tiled kernel.
+#[test]
+fn fused_attention_tracks_the_explicit_path_without_reference() {
+    let Some(path) = model_path() else { return };
+    let Ok(device) = Device::new_metal(0) else {
+        eprintln!("skipping: no Metal device");
+        return;
+    };
+    let mut prompt = vec![TTS, TEXT];
+    prompt.extend(std::iter::repeat_n(9707, 60));
+    prompt.push(AUDIO);
+    assert_tracks_the_explicit_path(fused_vs_explicit(&path, &device, &prompt, None, 3));
 }
 
 fn argmax(row: &[f32]) -> usize {

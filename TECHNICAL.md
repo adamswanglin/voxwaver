@@ -78,7 +78,7 @@ app — no sidecar process.
 
 Reproduce with the probe (numbers below: M4 base, 16 GB, Metal, Q4_K GGUF,
 2026-12-02, GPU otherwise idle; `PERF_EXPLICIT=1` switches the decode step
-back to the explicit attention path):
+and the prefill back to the explicit attention path):
 
 ```
 cargo run -p higgs-tts --features metal --release --example perf_probe -- \
