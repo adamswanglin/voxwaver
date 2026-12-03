@@ -107,16 +107,28 @@ impl Weights {
         cancel: &CancelFlag,
         sink: &dyn ProgressSink,
     ) -> Result<Generated> {
-        let n = self.config.n_codebooks;
         ensure!(params.max_new_tokens > 0, "max_new_tokens must be positive");
         ensure!(params.top_k > 0, "top_k must be positive");
         let max_ctx = prompt.len() + params.max_new_tokens;
         ensure!(max_ctx <= self.config.max_pos, "prompt + max_new_tokens exceed the model context");
 
         sink.progress(Progress::Prefill { chunk: 1, total: 1, tokens: prompt.len() });
-        let mut cache = crate::KvCache::new(&self.config, max_ctx, &self.device)?;
-        let mut logits = self.prefill(prompt, reference, &mut cache)?;
+        let mut cache = KvCache::new(&self.config, max_ctx, &self.device)?;
+        let logits = self.prefill(prompt, reference, &mut cache)?;
+        self.sample(logits, &mut cache, params, cancel, sink)
+    }
 
+    /// The Delayed-Stream loop over a cache that already holds the prompt,
+    /// from the logits of its last position.
+    fn sample(
+        &self,
+        mut logits: Tensor,
+        cache: &mut KvCache,
+        params: &SampleParams,
+        cancel: &CancelFlag,
+        sink: &dyn ProgressSink,
+    ) -> Result<Generated> {
+        let n = self.config.n_codebooks;
         let mut rng = Rng::new(params.seed);
         let mut state = StreamState::default();
         let mut steps: Vec<Vec<i32>> = Vec::new();
@@ -134,7 +146,7 @@ impl Weights {
             if step + 1 == params.max_new_tokens {
                 break;
             }
-            logits = self.step(&codes, &mut cache)?;
+            logits = self.step(&codes, cache)?;
             if (step + 1) % 25 == 0 {
                 sink.progress(Progress::Generating {
                     chunk: 1,
@@ -157,7 +169,9 @@ impl Weights {
     }
 
     /// Acoustic decoding of a finished Generation, untrimmed: through the
-    /// CPU copy when there is one, else on the model device.
+    /// CPU copy when there is one, else on the model device. Reports
+    /// `Decoding` before the decode starts; the overlapped decodes of
+    /// [`synthesize_text`](Self::synthesize_text) report it when they land.
     pub fn decode_generated(&self, generated: &Generated, sink: &dyn ProgressSink) -> Result<Vec<f32>> {
         sink.progress(Progress::Decoding { chunk: 1, total: 1, frames_total: generated.frames });
         let pcm = self.decoder().decode(&generated.codes, generated.frames, None)?;
@@ -205,7 +219,7 @@ impl Weights {
         let cpu_decoder = self.cpu_decoder.as_ref();
         let queue = Mutex::new(DecodeQueue::new());
         // The scope joins an in-flight decode before an error (cancellation
-        // included) leaves; the decoder checks the flag between blocks.
+        // included) leaves; the decoder checks the flag between residual units.
         thread::scope(|scope| -> Result<Synthesized> {
             let mut anchor: Option<EncodedReference> = None;
             let mut first_chunk = Generated { codes: Vec::new(), frames: 0 };
@@ -258,6 +272,9 @@ impl Weights {
             if let Some(p) = pending.take() {
                 waves.push(self.trimmed(queue.lock().unwrap().collect(p, sink, total)?));
             }
+            if cancel.is_cancelled() {
+                bail!("cancelled");
+            }
             let samples = join_chunks(&waves, self.config.sample_rate, CHUNK_GAP_MS, CHUNK_FADE_MS);
             sink.progress(Progress::Done {
                 frames,
@@ -276,7 +293,9 @@ struct Decoded {
 }
 
 /// Decodes running on CPU threads send their PCM here; `poll` reports the
-/// ones that landed since the last call.
+/// ones that landed since the last call. Only the main thread locks the
+/// queue and decode threads merely send, so a slow sink inside `poll` never
+/// holds a decode up.
 struct DecodeQueue {
     tx: Sender<Decoded>,
     rx: Receiver<Decoded>,

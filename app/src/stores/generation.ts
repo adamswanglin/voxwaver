@@ -52,8 +52,11 @@ const totalOf = (p: { total?: number }): number => Math.max(1, p.total ?? 1)
 /**
  * Progress within a phase, 0..1. Chunked phases (gen/decode) advance across
  * all chunks — `chunk` is 1-based — so the bar never restarts at 0 per chunk.
+ * A `decoding` that landed beside a later chunk's generation (Metal decodes
+ * chunk i while chunk i+1 generates) means chunk i is complete; on the
+ * critical path the event opens the decode, so the chunk is half-done.
  */
-function phaseFraction(p: GenProgress): number {
+function phaseFraction(p: GenProgress, landed: boolean): number {
   switch (p.stage) {
     case 'loading_lm':
       return 0.4
@@ -70,8 +73,7 @@ function phaseFraction(p: GenProgress): number {
     case 'unmasking':
       return (chunkOf(p) - 1 + p.step / Math.max(1, p.total_steps)) / totalOf(p)
     case 'decoding':
-      // emitted before each chunk's DAC decode; count it as half-done
-      return (chunkOf(p) - 0.5) / totalOf(p)
+      return (chunkOf(p) - (landed ? 0 : 0.5)) / totalOf(p)
     case 'writing_wav':
       return 0.5
     case 'done':
@@ -81,9 +83,9 @@ function phaseFraction(p: GenProgress): number {
 
 /** Apply an event: fill the phase's segment (monotonic) and auto-complete
  * every earlier segment (e.g. model load skipped because it is resident). */
-function applyToSegments(segs: GenSegment[], p: GenProgress): GenSegment[] {
+function applyToSegments(segs: GenSegment[], p: GenProgress, landed: boolean): GenSegment[] {
   const idx = SEGMENT_DEFS.findIndex((d) => d.key === PHASE_OF[p.stage])
-  const f = phaseFraction(p)
+  const f = phaseFraction(p, landed)
   return segs.map((s, i) => ({
     ...s,
     fraction: i < idx || p.stage === 'done' ? 1 : i === idx ? Math.max(s.fraction, f) : s.fraction,
@@ -106,13 +108,21 @@ interface GenerationStore extends GenState {
 }
 
 let wired = false
+/** Highest chunk the backend has started generating. */
+let genFrontier = 0
 function wireEvents() {
   if (wired) return
   wired = true
   onGenProgress((p) => {
-    const segments = applyToSegments(useGeneration.getState().segments, p)
+    if (p.stage === 'prefill' || p.stage === 'generating' || p.stage === 'unmasking') {
+      genFrontier = Math.max(genFrontier, chunkOf(p))
+    }
+    // A decode for a chunk behind the frontier finished in the background:
+    // it must not replace the stage of the chunk generating now.
+    const landed = p.stage === 'decoding' && chunkOf(p) < genFrontier
+    const segments = applyToSegments(useGeneration.getState().segments, p, landed)
     const patch: Partial<GenState> = { segments }
-    Object.assign(patch, stageText(p))
+    if (!landed) Object.assign(patch, stageText(p))
     useGeneration.setState(patch)
   })
   onGenLog(() => {
@@ -179,6 +189,7 @@ export const useGeneration = create<GenerationStore>((set) => ({
 
   run: async (req) => {
     wireEvents()
+    genFrontier = 0
     set({
       running: true,
       cancelling: false,
