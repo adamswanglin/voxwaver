@@ -1,5 +1,7 @@
 //! End-to-end Higgs TTS 3 CLI: text (+ optional voice reference) → Delayed
-//! Stream generation → Acoustic Decoder → WAV.
+//! Stream generation → Acoustic Decoder → WAV. Long text is split into
+//! sentence chunks of ~20 s; without a voice reference the first chunk's
+//! codes become the reference for the rest.
 //!
 //! cargo run -p higgs-tts --features metal --release --example higgs_tts -- \
 //!     --gguf <model.gguf> --tokenizer <tokenizer.json> \
@@ -8,12 +10,15 @@
 //!     [--ref-codes codes.bin] [--codes-out codes.bin] \
 //!     [--temperature 0.8] [--top-k 50] [--max-new-tokens 1024] [--seed 0] \
 //!     [--device auto|cpu|metal|cuda]
+//!
+//! `--max-new-tokens` caps every chunk; `--codes-out` writes the first
+//! chunk's codes (frame-major `[T, 8]` i32), the format `--ref-codes` reads.
 
 use anyhow::{bail, Context, Result};
 use higgs_tts::config::FRAME_RATE;
 use higgs_tts::device::select_device;
 use higgs_tts::weights;
-use higgs_tts::{build_prompt, HiggsTokenizer, Reference, SampleParams};
+use higgs_tts::{build_prompt, VoiceRef, HiggsTokenizer, Reference, SampleParams};
 use std::path::PathBuf;
 use std::time::Instant;
 use tts_common::wavio::{read_wav_mono, write_wav};
@@ -86,10 +91,15 @@ struct StderrProgress(Instant);
 impl ProgressSink for StderrProgress {
     fn progress(&self, p: Progress) {
         match p {
-            Progress::Prefill { tokens, .. } => eprintln!("[higgs] prefilling {tokens} tokens"),
-            Progress::Generating { frames, .. } => eprintln!("[higgs] generated {frames} frames"),
-            Progress::Decoding { frames_total, .. } => {
-                eprintln!("[higgs] decoding {frames_total} frames")
+            Progress::Chunks { total } => eprintln!("[higgs] text split into {total} chunks"),
+            Progress::Prefill { chunk, total, tokens } => {
+                eprintln!("[higgs] chunk {chunk}/{total}: prefilling {tokens} tokens")
+            }
+            Progress::Generating { chunk, total, frames, .. } => {
+                eprintln!("[higgs] chunk {chunk}/{total}: generated {frames} frames")
+            }
+            Progress::Decoding { chunk, total, frames_total } => {
+                eprintln!("[higgs] chunk {chunk}/{total}: decoding {frames_total} frames")
             }
             Progress::Done { frames, seconds } => {
                 eprintln!(
@@ -99,6 +109,10 @@ impl ProgressSink for StderrProgress {
             }
             _ => {}
         }
+    }
+
+    fn log(&self, msg: &str) {
+        eprintln!("{msg}");
     }
 }
 
@@ -141,24 +155,21 @@ fn main() -> Result<()> {
         }
         (None, None) => None,
     };
-    let reference = encoded.as_ref().map(|e| e.reference());
-    let prompt = build_prompt(
-        &tokenizer,
-        &cli.text,
-        Reference {
-            transcript: cli.ref_text.as_deref(),
-            audio_slots: encoded
-                .as_ref()
-                .map(|e| e.frames + weights.config.n_codebooks - 1),
-        },
-    )?;
-    eprintln!("[higgs] text → {} prompt positions", prompt.len());
+    let voice = encoded
+        .as_ref()
+        .map(|codes| VoiceRef { codes, transcript: cli.ref_text.as_deref() });
 
     if cli.tf_check {
-        let Some(reference) = reference else {
-            bail!("--tf-check needs --ref-wav");
+        let Some(voice) = voice else {
+            bail!("--tf-check needs --ref-wav or --ref-codes");
         };
-        let check = weights.teacher_forcing(&prompt, reference)?;
+        let n = weights.config.n_codebooks;
+        let prompt = build_prompt(
+            &tokenizer,
+            &cli.text,
+            Reference { transcript: voice.transcript, audio_slots: Some(voice.codes.frames + n - 1) },
+        )?;
+        let check = weights.teacher_forcing(&prompt, voice.codes.reference())?;
         eprintln!(
             "[higgs] teacher forcing on the reference: codebook 0 top-1 {}/{} ({:.1}%)",
             check.top1,
@@ -168,16 +179,23 @@ fn main() -> Result<()> {
     }
 
     let cancel = CancelFlag::new();
-    let generated = weights.generate(&prompt, reference, &cli.params, &cancel, &sink)?;
+    let synthesized =
+        weights.synthesize_text(&tokenizer, &cli.text, voice, &cli.params, &cancel, &sink)?;
     if let Some(path) = &cli.codes_out {
-        let mut raw = Vec::with_capacity(generated.codes.len() * 4);
-        for code in &generated.codes {
+        let mut raw = Vec::with_capacity(synthesized.first_chunk.codes.len() * 4);
+        for code in &synthesized.first_chunk.codes {
             raw.extend_from_slice(&code.to_le_bytes());
         }
         std::fs::write(path, &raw)?;
-        eprintln!("[higgs] wrote {} codes ({} frames × {}) to {}", generated.frames, generated.frames, weights.config.n_codebooks, path.display());
+        eprintln!(
+            "[higgs] wrote {} codes ({} frames × {}) to {}",
+            synthesized.first_chunk.codes.len(),
+            synthesized.first_chunk.frames,
+            weights.config.n_codebooks,
+            path.display()
+        );
     }
-    let pcm = weights.decode_generated(&generated, &sink)?;
+    let pcm = synthesized.samples;
     if pcm.is_empty() {
         bail!("generation produced no audio");
     }
@@ -187,7 +205,7 @@ fn main() -> Result<()> {
         "[higgs] wrote {} ({seconds:.2}s @ {} Hz, {} frames @ {FRAME_RATE} fps)",
         cli.out.display(),
         weights.config.sample_rate,
-        (seconds * FRAME_RATE).round() as usize,
+        synthesized.frames,
     );
     Ok(())
 }

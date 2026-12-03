@@ -23,7 +23,7 @@
 use anyhow::{Context, Result};
 use candle_core::Device;
 use higgs_tts::device::select_device;
-use higgs_tts::{build_prompt, weights, EncodedReference, HiggsTokenizer, Reference, SampleParams, Weights};
+use higgs_tts::{weights, EncodedReference, HiggsTokenizer, SampleParams, VoiceRef, Weights};
 use serde::Deserialize;
 use std::io::{Cursor, Read};
 use std::path::PathBuf;
@@ -198,24 +198,17 @@ struct Engine {
     timeout: Duration,
 }
 
-/// The prompt and reference codes for `job`; everything that can be the
-/// client's fault is reported here (→ 400).
-fn prepare(weights: &Weights, tokenizer: &HiggsTokenizer, job: &Job) -> Result<(Vec<i32>, Option<EncodedReference>), String> {
-    let encoded = match &job.ref_wav {
+/// The reference codes for `job`; everything that can be the client's
+/// fault is reported here (→ 400).
+fn prepare(weights: &Weights, job: &Job) -> Result<Option<EncodedReference>, String> {
+    match &job.ref_wav {
         Some(path) => {
             let (pcm, sr) = read_wav_mono(path).map_err(|e| format!("reading {}: {e:#}", path.display()))?;
             let pcm = if sr == weights.config.sample_rate { pcm } else { resample(&pcm, sr, weights.config.sample_rate) };
-            Some(weights.encode_reference(&pcm).map_err(|e| format!("encoding the reference: {e:#}"))?)
+            weights.encode_reference(&pcm).map(Some).map_err(|e| format!("encoding the reference: {e:#}"))
         }
-        None => None,
-    };
-    let prompt = build_prompt(
-        tokenizer,
-        &job.text,
-        Reference { transcript: job.ref_transcript.as_deref(), audio_slots: encoded.as_ref().map(|e| e.frames + weights.config.n_codebooks - 1) },
-    )
-    .map_err(|e| format!("tokenizing the text: {e:#}"))?;
-    Ok((prompt, encoded))
+        None => Ok(None),
+    }
 }
 
 struct StderrProgress(Instant);
@@ -223,19 +216,27 @@ struct StderrProgress(Instant);
 impl ProgressSink for StderrProgress {
     fn progress(&self, p: Progress) {
         match p {
-            Progress::Prefill { tokens, .. } => eprintln!("[serve] prefilling {tokens} tokens"),
-            Progress::Generating { frames, fps, .. } => eprintln!("[serve] generated {frames} frames ({fps:.1}/s)"),
-            Progress::Decoding { frames_total, .. } => eprintln!("[serve] decoding {frames_total} frames"),
+            Progress::Chunks { total } => eprintln!("[serve] text split into {total} chunks"),
+            Progress::Prefill { chunk, total, tokens, .. } => eprintln!("[serve] chunk {chunk}/{total}: prefilling {tokens} tokens"),
+            Progress::Generating { chunk, total, frames, fps, .. } => {
+                eprintln!("[serve] chunk {chunk}/{total}: generated {frames} frames ({fps:.1}/s)")
+            }
+            Progress::Decoding { chunk, total, frames_total } => eprintln!("[serve] chunk {chunk}/{total}: decoding {frames_total} frames"),
             Progress::Done { frames, seconds } => eprintln!("[serve] {frames} frames ({seconds:.2}s audio) in {:.2}s", self.0.elapsed().as_secs_f64()),
             _ => {}
         }
+    }
+
+    fn log(&self, msg: &str) {
+        eprintln!("{msg}");
     }
 }
 
 /// The engine part of a request. The 504 marks a run the timeout cancelled.
 fn synthesize(engine: &Engine, weights: &Weights, job: &Job) -> Result<Vec<f32>, (u16, String)> {
     let started = Instant::now();
-    let (prompt, encoded) = prepare(weights, &engine.tokenizer, job).map_err(|msg| (400, msg))?;
+    let encoded = prepare(weights, job).map_err(|msg| (400, msg))?;
+    let voice = encoded.as_ref().map(|codes| VoiceRef { codes, transcript: job.ref_transcript.as_deref() });
     let cancel = CancelFlag::new();
     let timed_out = Arc::new(AtomicBool::new(false));
     let (done_tx, done_rx) = mpsc::channel::<()>();
@@ -251,7 +252,8 @@ fn synthesize(engine: &Engine, weights: &Weights, job: &Job) -> Result<Vec<f32>,
         });
     }
     let result = weights
-        .synthesize(&prompt, encoded.as_ref().map(|e| e.reference()), &job.params, &cancel, &StderrProgress(started))
+        .synthesize_text(&engine.tokenizer, &job.text, voice, &job.params, &cancel, &StderrProgress(started))
+        .map(|out| out.samples)
         .map_err(|e| format!("{e:#}"))
         .and_then(|pcm| if pcm.is_empty() { Err("generation produced no audio".into()) } else { Ok(pcm) });
     let _ = done_tx.send(());

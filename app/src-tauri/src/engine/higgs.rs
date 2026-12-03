@@ -2,14 +2,14 @@
 //! Voice cloning re-encodes the stored `ref.wav` with this Kind's audio
 //! tokenizer; the reference codes are cached per Kind by the app.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::path::Path;
 use tts_common::{wavio, CancelFlag, Progress, ProgressSink};
 
 use super::params::{f64_param, i64_param, GenParamsMap};
 use super::{waveform_rms, EncodedRef, EngineBackend, GenAudio, GenJob, RefMat};
 use crate::models::ModelKind;
-use higgs_tts::{EncodedReference, HiggsTokenizer, Reference, SampleParams, Weights};
+use higgs_tts::{EncodedReference, HiggsTokenizer, SampleParams, VoiceRef, Weights};
 
 pub struct HiggsBackend {
     weights: Weights,
@@ -32,7 +32,9 @@ impl EngineBackend for HiggsBackend {
         ModelKind::HiggsTts3
     }
 
-    /// `instruct` and `lang` have no Higgs equivalent.
+    /// `instruct` and `lang` have no Higgs equivalent. Long text is
+    /// chunked by the crate; without a voice the first chunk anchors the
+    /// rest, so the default voice stays the same throughout.
     fn generate(
         &mut self,
         job: &GenJob,
@@ -41,22 +43,15 @@ impl EngineBackend for HiggsBackend {
         sink: &dyn ProgressSink,
     ) -> Result<GenAudio> {
         let params = sample_params(&job.params, job.seed);
-        let n = self.weights.config.n_codebooks;
-        let reference = ref_mat.map(|r| reference_codes(n, r)).transpose()?;
-        let prompt = higgs_tts::build_prompt(
-            &self.tokenizer,
-            &job.text,
-            Reference {
-                // a blank transcript (voice without any cache) is "none",
-                // not an empty <|ref_text|> block
-                transcript: ref_mat.and_then(|r| (!r.transcript.trim().is_empty()).then_some(r.transcript.as_str())),
-                // placeholder rows for the Reference Audio slot: T_ref + N - 1
-                audio_slots: reference.as_ref().map(|e| e.frames + n - 1),
-            },
-        )
-        .context("tokenizing the text")?;
-        let samples = self.weights.synthesize(&prompt, reference.as_ref().map(|e| e.reference()), &params, cancel, sink)?;
-        Ok(GenAudio { samples, sample_rate: self.weights.config.sample_rate })
+        let reference = ref_mat.map(|r| reference_codes(self.weights.config.n_codebooks, r)).transpose()?;
+        let voice = reference.as_ref().map(|codes| VoiceRef {
+            codes,
+            // a blank transcript (voice without any cache) is "none",
+            // not an empty <|ref_text|> block
+            transcript: ref_mat.and_then(|r| (!r.transcript.trim().is_empty()).then_some(r.transcript.as_str())),
+        });
+        let synthesized = self.weights.synthesize_text(&self.tokenizer, &job.text, voice, &params, cancel, sink)?;
+        Ok(GenAudio { samples: synthesized.samples, sample_rate: self.weights.config.sample_rate })
     }
 
     /// Encode a reference WAV (any common sample rate) into Reference Codes

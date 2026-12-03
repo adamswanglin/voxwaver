@@ -1,20 +1,25 @@
 //! Delayed-Stream generation: sample eight codes per step, force BOC into
 //! the codebooks that have not started yet, stop six steps after EOC on
-//! codebook 0, then realign the steps into Audio Frames.
+//! codebook 0, then realign the steps into Audio Frames. On top of the
+//! single-prompt loop, `synthesize_text` chunks a long target into
+//! sentences and chains the chunks under one voice.
 
 use anyhow::{bail, ensure, Result};
 
+use crate::audio::{join_chunks, trim_silence, CHUNK_FADE_MS, CHUNK_GAP_MS, SILENCE_DB};
 use crate::backbone::ReferenceCodes;
+use crate::chunk::{split_chunks, DEFAULT_CHUNK_TOKENS};
 use crate::delayed::{restore, BOC, EOC};
+use crate::prompt::{build_prompt, Reference};
+use crate::tokenizer::HiggsTokenizer;
 use crate::weights::Weights;
+use crate::EncodedReference;
 use tts_common::{CancelFlag, Progress, ProgressSink};
 
 /// Temperatures at or below this decode greedily (no sampling).
 pub const GREEDY_TEMPERATURE: f64 = 1e-5;
-/// Silence floor for the trailing trim, as in the reference CLI.
-pub const TRIM_DB: f32 = -100.0;
 
-/// Official sampling defaults.
+/// Official sampling defaults; `max_new_tokens` caps every chunk.
 #[derive(Debug, Clone)]
 pub struct SampleParams {
     pub temperature: f64,
@@ -35,6 +40,25 @@ impl Default for SampleParams {
 pub struct Generated {
     pub codes: Vec<i32>,
     pub frames: usize,
+}
+
+/// The voice every chunk is cloned from.
+#[derive(Clone, Copy, Debug)]
+pub struct VoiceRef<'a> {
+    pub codes: &'a EncodedReference,
+    pub transcript: Option<&'a str>,
+}
+
+/// Output of [`Weights::synthesize_text`].
+#[derive(Debug)]
+pub struct Synthesized {
+    /// The joined PCM of all chunks.
+    pub samples: Vec<f32>,
+    /// Frames generated across all chunks, before trimming.
+    pub frames: usize,
+    /// The first chunk: its codes (and text) are what later chunks cloned
+    /// when no voice was given.
+    pub first_chunk: Generated,
 }
 
 /// BOC forcing and EOC countdown across steps.
@@ -126,46 +150,109 @@ impl Weights {
         Ok(Generated { codes, frames })
     }
 
-    /// `generate` + Acoustic Decoder + trailing-silence trim: the PCM the app plays.
-    pub fn synthesize(
-        &self,
-        prompt: &[i32],
-        reference: Option<ReferenceCodes<'_>>,
-        params: &SampleParams,
-        cancel: &CancelFlag,
-        sink: &dyn ProgressSink,
-    ) -> Result<Vec<f32>> {
-        let generated = self.generate(prompt, reference, params, cancel, sink)?;
-        if cancel.is_cancelled() {
-            bail!("cancelled");
-        }
-        self.decode_generated(&generated, sink)
-    }
-
-    /// Acoustic decoding of a finished Generation, with the trailing-silence trim.
+    /// Acoustic decoding of a finished Generation, untrimmed.
     pub fn decode_generated(&self, generated: &Generated, sink: &dyn ProgressSink) -> Result<Vec<f32>> {
         sink.progress(Progress::Decoding { chunk: 1, total: 1, frames_total: generated.frames });
-        let mut pcm = self.decode_acoustic(&generated.codes, generated.frames)?;
-        trim_trailing_silence(&mut pcm, TRIM_DB);
+        let pcm = self.decode_acoustic(&generated.codes, generated.frames)?;
         sink.progress(Progress::Done {
             frames: generated.frames,
             seconds: pcm.len() as f32 / self.config.sample_rate as f32,
         });
         Ok(pcm)
     }
+
+    /// Long-form synthesis: split `text` into sentence chunks of at most
+    /// [`DEFAULT_CHUNK_TOKENS`] tokens, generate and decode each one, trim
+    /// its edges and join them. Without a `voice` the first chunk's codes
+    /// and text become the reference for the rest, so the voice stays put.
+    pub fn synthesize_text(
+        &self,
+        tok: &HiggsTokenizer,
+        text: &str,
+        voice: Option<VoiceRef<'_>>,
+        params: &SampleParams,
+        cancel: &CancelFlag,
+        sink: &dyn ProgressSink,
+    ) -> Result<Synthesized> {
+        let chunks = split_chunks(tok, text, DEFAULT_CHUNK_TOKENS)?;
+        ensure!(!chunks.is_empty(), "text is empty");
+        let total = chunks.len();
+        if total > 1 {
+            sink.progress(Progress::Chunks { total });
+            sink.log(&format!("[higgs] text split into {total} chunks"));
+        }
+        let n = self.config.n_codebooks;
+        let mut anchor: Option<EncodedReference> = None;
+        let mut first_chunk = Generated { codes: Vec::new(), frames: 0 };
+        let mut frames = 0;
+        let mut waves: Vec<Vec<f32>> = Vec::with_capacity(total);
+        for (i, chunk) in chunks.iter().enumerate() {
+            if cancel.is_cancelled() {
+                bail!("cancelled");
+            }
+            let voice = match voice {
+                Some(v) => Some(v),
+                None => anchor.as_ref().map(|a| VoiceRef { codes: a, transcript: Some(chunks[0].as_str()) }),
+            };
+            let prompt = build_prompt(
+                tok,
+                chunk,
+                Reference {
+                    transcript: voice.and_then(|v| v.transcript),
+                    audio_slots: voice.map(|v| v.codes.frames + n - 1),
+                },
+            )?;
+            let chunk_sink = ChunkSink { inner: sink, chunk: i + 1, total };
+            chunk_sink.log(&format!("[higgs] chunk {}/{total}: {} prompt positions", i + 1, prompt.len()));
+            let generated = self.generate(&prompt, voice.map(|v| v.codes.reference()), params, cancel, &chunk_sink)?;
+            let pcm = self.decode_generated(&generated, &chunk_sink)?;
+            if cancel.is_cancelled() {
+                bail!("cancelled");
+            }
+            frames += generated.frames;
+            waves.push(trim_silence(&pcm, self.config.sample_rate, SILENCE_DB).to_vec());
+            if i == 0 {
+                if total > 1 && voice.is_none() {
+                    anchor = Some(EncodedReference { codes: generated.codes.clone(), frames: generated.frames });
+                }
+                first_chunk = generated;
+            }
+        }
+        let samples = join_chunks(&waves, self.config.sample_rate, CHUNK_GAP_MS, CHUNK_FADE_MS);
+        sink.progress(Progress::Done {
+            frames,
+            seconds: samples.len() as f32 / self.config.sample_rate as f32,
+        });
+        Ok(Synthesized { samples, frames, first_chunk })
+    }
 }
 
-/// Drop trailing near-silence, keeping up to 20 ms of it as a soft tail.
-pub fn trim_trailing_silence(pcm: &mut Vec<f32>, db_threshold: f32) {
-    let threshold = 10f32.powf(db_threshold / 20.0);
-    let n = pcm.len();
-    let mut cut = n;
-    while cut > 0 && pcm[cut - 1].abs() < threshold {
-        cut -= 1;
+/// Relabels the single-chunk progress of `generate`/`decode_generated` as
+/// chunk `chunk` of `total` and holds back their `Done` (the chunk loop
+/// emits one for the whole text).
+struct ChunkSink<'a> {
+    inner: &'a dyn ProgressSink,
+    chunk: usize,
+    total: usize,
+}
+
+impl ProgressSink for ChunkSink<'_> {
+    fn progress(&self, p: Progress) {
+        let (chunk, total) = (self.chunk, self.total);
+        let relabelled = match p {
+            Progress::Prefill { tokens, .. } => Progress::Prefill { chunk, total, tokens },
+            Progress::Generating { frames, max_frames, fps, .. } => {
+                Progress::Generating { chunk, total, frames, max_frames, fps }
+            }
+            Progress::Decoding { frames_total, .. } => Progress::Decoding { chunk, total, frames_total },
+            Progress::Done { .. } => return,
+            other => other,
+        };
+        self.inner.progress(relabelled);
     }
-    if cut < n {
-        cut = (cut + 480).min(n);
-        pcm.truncate(cut);
+
+    fn log(&self, msg: &str) {
+        self.inner.log(msg)
     }
 }
 
@@ -293,19 +380,6 @@ mod tests {
         assert_eq!(draw(42), draw(42));
         // The clear maximum dominates every draw.
         assert!(draw(42).iter().filter(|&&c| c == 7).count() >= 40);
-    }
-
-    #[test]
-    fn trim_keeps_a_twenty_millisecond_tail() {
-        let mut pcm = vec![0.5f32; 1000];
-        pcm.extend(vec![0.0f32; 5000]);
-        trim_trailing_silence(&mut pcm, TRIM_DB);
-        assert_eq!(pcm.len(), 1000 + 480);
-        // Cutting into nothing leaves at most the 20 ms tail: a fully silent
-        // clip is unchanged (the reference clamps `cut` at 0, then keeps 480).
-        let mut silent = vec![0.0f32; 100];
-        trim_trailing_silence(&mut silent, TRIM_DB);
-        assert_eq!(silent.len(), 100);
     }
 
     #[test]

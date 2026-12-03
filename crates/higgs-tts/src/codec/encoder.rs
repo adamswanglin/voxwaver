@@ -36,6 +36,7 @@ const AC_PAD: [usize; 5] = [4, 3, 2, 1, 2];
 const NORM_EPS: f64 = 1e-5;
 
 /// RVQ codes of a reference clip, frame-major `[frames × n_codebooks]`.
+#[derive(Debug)]
 pub struct EncodedReference {
     pub codes: Vec<i32>,
     pub frames: usize,
