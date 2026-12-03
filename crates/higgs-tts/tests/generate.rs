@@ -124,8 +124,9 @@ fn tokenizer_path() -> Option<PathBuf> {
     None
 }
 
+/// Progress labels in `.0`, log lines in `.1`.
 #[derive(Default)]
-struct RecSink(std::sync::Mutex<Vec<String>>);
+struct RecSink(std::sync::Mutex<Vec<String>>, std::sync::Mutex<Vec<String>>);
 
 impl tts_common::ProgressSink for RecSink {
     fn progress(&self, p: tts_common::Progress) {
@@ -139,6 +140,10 @@ impl tts_common::ProgressSink for RecSink {
             other => format!("{other:?}"),
         };
         self.0.lock().unwrap().push(label);
+    }
+
+    fn log(&self, msg: &str) {
+        self.1.lock().unwrap().push(msg.to_owned());
     }
 }
 
@@ -367,9 +372,11 @@ fn prefix_reuse_matches_a_one_shot_prompt() {
     let frames = a.len().min(b.len()) / n;
     let same = |f: usize| a[f * n..(f + 1) * n] == b[f * n..(f + 1) * n];
     let first_divergence = (0..frames).find(|&f| !same(f));
-    let agreed = (0..frames.min(100)).filter(|&f| same(f)).count();
-    eprintln!("prefix reuse: {frames} frames compared, first divergence at {first_divergence:?}, {agreed} of the first {} frames agree", frames.min(100));
-    assert!(agreed >= 99, "{agreed} of the first 100 frames agree with the one-shot prompt");
+    let compared = frames.min(100);
+    let agreed = (0..compared).filter(|&f| same(f)).count();
+    eprintln!("prefix reuse: {frames} frames compared, first divergence at {first_divergence:?}, {agreed} of the first {compared} frames agree");
+    assert!(compared >= 50, "only {compared} frames to compare");
+    assert!(agreed * 100 >= compared * 99, "{agreed} of the first {compared} frames agree with the one-shot prompt");
 }
 
 /// A single chunk runs as one plain prompt: the prefill covers all of it
@@ -389,9 +396,42 @@ fn a_single_chunk_runs_as_one_prompt() {
     let events = sink.0.lock().unwrap().clone();
     assert_eq!(events[0], format!("prefill:1/1:{}", tok.encode(VOICE_TEXT).unwrap().len() + 3), "{events:?}");
     assert_eq!(events[1], "decoding:1/1", "{events:?}");
-    assert!(events.iter().any(|e| e == "decoding:1/1"), "{events:?}");
     assert_eq!(events.iter().filter(|e| e.as_str() == "done").count(), 1, "{events:?}");
     assert_eq!(events.last().unwrap(), "done");
+}
+
+/// One chunk under a voice is one plain prompt too: the prefill covers the
+/// whole prompt and no shared prefix is set up.
+#[test]
+fn a_single_chunk_with_a_voice_runs_as_one_prompt() {
+    let (Some(path), Some(tokenizer), Ok(device)) = (model_path(), tokenizer_path(), Device::new_metal(0)) else { return };
+    let weights = load(&path, &device, &NullSink).unwrap();
+    let tok = higgs_tts::HiggsTokenizer::load(&tokenizer).unwrap();
+    let voice = voice(&weights, &tok);
+    let n = HiggsConfig::default().n_codebooks;
+
+    let params = SampleParams { temperature: 0.0, max_new_tokens: 16, ..SampleParams::default() };
+    let sink = RecSink::default();
+    let out = weights
+        .synthesize_text(
+            &tok,
+            VOICE_TEXT,
+            Some(higgs_tts::VoiceRef { codes: &voice, transcript: Some(VOICE_TEXT) }),
+            &params,
+            &CancelFlag::new(),
+            &sink,
+        )
+        .unwrap();
+    let events = sink.0.lock().unwrap().clone();
+    let logs = sink.1.lock().unwrap().clone();
+    eprintln!("{events:?}");
+    let prefix = higgs_tts::prompt::layout_prefix(tok.controls(), Some(&tok.encode(VOICE_TEXT).unwrap()), Some(voice.frames + n - 1));
+    assert_eq!(events[0], format!("prefill:1/1:{}", prefix.len() + target_len(&tok, VOICE_TEXT)), "{events:?}");
+    assert_eq!(events[1], "decoding:1/1", "{events:?}");
+    assert_eq!(events.iter().filter(|e| e.as_str() == "done").count(), 1, "{events:?}");
+    assert_eq!(events.last().unwrap(), "done");
+    assert!(!logs.iter().any(|l| l.contains("shared prefix")), "a single chunk must not set up a shared prefix: {logs:?}");
+    assert!(out.samples.iter().all(|s| s.is_finite()));
 }
 
 struct CancelOnGenerating {
@@ -411,7 +451,7 @@ impl tts_common::ProgressSink for CancelOnGenerating {
     }
 }
 
-/// Cancelling while a chunk generates returns long before the in-flight
+/// Cancelling while a chunk generates returns well before the in-flight
 /// CPU decode of the previous chunk would end, with that decode stopped and
 /// its result dropped.
 #[test]

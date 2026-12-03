@@ -57,6 +57,13 @@ pub struct VoiceRef<'a> {
     pub transcript: Option<&'a str>,
 }
 
+impl VoiceRef<'_> {
+    /// Placeholder rows the voice's Reference Audio takes in a prompt.
+    pub fn audio_slots(&self, n_codebooks: usize) -> usize {
+        self.codes.frames + n_codebooks - 1
+    }
+}
+
 /// Output of [`Weights::synthesize_text`].
 #[derive(Debug)]
 pub struct Synthesized {
@@ -199,7 +206,7 @@ impl Weights {
     /// and text become the reference for the rest, so the voice stays put.
     ///
     /// Every chunk that clones the reference continues one shared prefix
-    /// (the control tokens, the reference text and audio): prefilled once,
+    /// (the control tokens, the reference transcript and audio): prefilled once,
     /// it is reused by rewinding the cache, so each chunk prefills only its
     /// own text target. A single chunk, and chunk 0 without a voice, run as
     /// one plain prompt.
@@ -266,7 +273,7 @@ impl Weights {
                         chunk,
                         Reference {
                             transcript: voice.and_then(|v| v.transcript),
-                            audio_slots: voice.map(|v| v.codes.frames + n - 1),
+                            audio_slots: voice.map(|v| v.audio_slots(n)),
                         },
                     )?;
                     chunk_sink.log(&format!("[higgs] chunk {}/{total}: {} prompt positions", i + 1, prompt.len()));
@@ -330,12 +337,14 @@ impl Weights {
         let ids = layout_prefix(
             tok.controls(),
             transcript.as_deref(),
-            Some(voice.codes.frames + self.config.n_codebooks - 1),
+            Some(voice.audio_slots(self.config.n_codebooks)),
         );
         let longest = targets.iter().map(Vec::len).max().unwrap_or(0);
+        let max_ctx = ids.len() + longest + params.max_new_tokens;
+        ensure!(max_ctx <= self.config.max_pos, "prompt + max_new_tokens exceed the model context");
         sink.progress(Progress::Prefill { chunk: 1, total: 1, tokens: ids.len() + targets[chunk].len() });
         let started = Instant::now();
-        let mut cache = KvCache::new(&self.config, ids.len() + longest + params.max_new_tokens, &self.device)?;
+        let mut cache = KvCache::new(&self.config, max_ctx, &self.device)?;
         self.prefill(&ids, Some(voice.codes.reference()), &mut cache)?;
         sink.log(&format!("[higgs] shared prefix: {} positions in {:.2?}", ids.len(), started.elapsed()));
         Ok(Prefix { cache, len: ids.len() })
