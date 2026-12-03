@@ -174,3 +174,98 @@ fn synthesize_text_chunks_a_long_target_under_one_voice() {
 
 /// Two sentences that overflow the 75-token budget.
 const LONG_TEXT: &str = "严冬时节，鹅毛一样的大雪片在天空中到处飞舞着，有一个王后坐在王宫里的一扇窗子边，正在为她的女儿做针线活儿，寒风卷着雪片飘进了窗子，乌木窗台上飘落了不少雪花。她抬头向窗外望去，一不留神，针刺进了她的手指，红红的鲜血从针口流了出来，有三点血滴落在飘进窗子的雪花上。";
+
+/// Three chunks' worth.
+const LONGER_TEXT: &str = "严冬时节，鹅毛一样的大雪片在天空中到处飞舞着，有一个王后坐在王宫里的一扇窗子边，正在为她的女儿做针线活儿，寒风卷着雪片飘进了窗子，乌木窗台上飘落了不少雪花。她抬头向窗外望去，一不留神，针刺进了她的手指，红红的鲜血从针口流了出来，有三点血滴落在飘进窗子的雪花上。夜幕降临的时候，森林里静悄悄的，小鹿们回到各自的窝里，猫头鹰睁大了眼睛开始巡逻，微风穿过树梢发出沙沙的响声，远处的山峦在月光下显得格外安静而神秘。";
+
+/// Metal keeps a second acoustic decoder on the CPU, read through the slot
+/// filter; it decodes bit for bit like the decoder of a CPU-loaded model.
+#[test]
+fn cpu_decoder_matches_a_cpu_loaded_model() {
+    let (Some(path), Ok(device)) = (model_path(), Device::new_metal(0)) else { return };
+    let weights = load(&path, &device, &NullSink).unwrap();
+    assert!(weights.cpu_decoder.is_some(), "Metal loads a CPU decoder");
+    let reference = load(&path, &Device::Cpu, &NullSink).unwrap();
+    assert!(reference.cpu_decoder.is_none(), "the CPU model needs no second decoder");
+
+    let frames = 100;
+    let n = HiggsConfig::default().n_codebooks;
+    let mut state = 11u64;
+    let codes: Vec<i32> = (0..frames * n)
+        .map(|_| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) % 1024) as i32
+        })
+        .collect();
+    let cpu = weights.decode_generated(&higgs_tts::Generated { codes: codes.clone(), frames }, &NullSink).unwrap();
+    let expected = reference.decode_acoustic(&codes, frames).unwrap();
+    assert_eq!(cpu, expected);
+    let gpu = weights.decode_acoustic(&codes, frames).unwrap();
+    let max_abs = cpu.iter().zip(&gpu).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+    eprintln!("cpu decoder vs gpu decoder: max abs {max_abs:.3e}");
+}
+
+/// With a CPU decoder a chunk's decode runs beside the next chunk's
+/// generation: its `Decoding` lands while the next chunk is generating,
+/// before the chunk after that starts; `Done` comes once, at the end.
+#[test]
+fn chunks_decode_beside_the_next_chunk_generation() {
+    let (Some(path), Some(tokenizer), Ok(device)) = (model_path(), tokenizer_path(), Device::new_metal(0)) else { return };
+    let weights = load(&path, &device, &NullSink).unwrap();
+    let tokenizer = higgs_tts::HiggsTokenizer::load(&tokenizer).unwrap();
+    assert_eq!(higgs_tts::chunk::split_chunks(&tokenizer, LONGER_TEXT, higgs_tts::DEFAULT_CHUNK_TOKENS).unwrap().len(), 3);
+
+    let params = SampleParams::default();
+    let sink = RecSink::default();
+    let out = weights
+        .synthesize_text(&tokenizer, LONGER_TEXT, None, &params, &CancelFlag::new(), &sink)
+        .unwrap();
+    let events = sink.0.lock().unwrap().clone();
+    eprintln!("{events:?}");
+    let pos = |label: &str| events.iter().position(|e| e == label).unwrap_or_else(|| panic!("missing {label}"));
+    for chunk in 1..=3 {
+        assert!(pos(&format!("generating:{chunk}/3")) < pos(&format!("decoding:{chunk}/3")), "{events:?}");
+    }
+    // Chunk 1's decode lands while chunk 2 generates, before chunk 3 starts.
+    let d1 = pos("decoding:1/3");
+    assert!(events[..d1].contains(&"generating:2/3".to_string()), "{events:?}");
+    assert!(d1 < pos("prefill:3/3"), "{events:?}");
+    assert_eq!(events.iter().filter(|e| e.as_str() == "done").count(), 1, "{events:?}");
+    assert_eq!(events.last().unwrap(), "done");
+    assert!(out.samples.iter().all(|s| s.is_finite()));
+}
+
+struct CancelOnGenerating {
+    cancel: CancelFlag,
+    at: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+impl tts_common::ProgressSink for CancelOnGenerating {
+    fn progress(&self, p: tts_common::Progress) {
+        if let tts_common::Progress::Generating { chunk: 2, .. } = p {
+            let mut at = self.at.lock().unwrap();
+            if at.is_none() {
+                self.cancel.cancel();
+                *at = Some(std::time::Instant::now());
+            }
+        }
+    }
+}
+
+/// Cancelling while a chunk generates returns within a second, with the
+/// CPU decode of the previous chunk stopped and its result dropped.
+#[test]
+fn cancelling_during_generation_stops_the_cpu_decode() {
+    let (Some(path), Some(tokenizer), Ok(device)) = (model_path(), tokenizer_path(), Device::new_metal(0)) else { return };
+    let weights = load(&path, &device, &NullSink).unwrap();
+    let tokenizer = higgs_tts::HiggsTokenizer::load(&tokenizer).unwrap();
+    let sink = CancelOnGenerating { cancel: CancelFlag::new(), at: std::sync::Mutex::new(None) };
+
+    let err = weights
+        .synthesize_text(&tokenizer, LONGER_TEXT, None, &SampleParams::default(), &sink.cancel, &sink)
+        .unwrap_err();
+    assert!(err.to_string().contains("cancelled"), "{err}");
+    let waited = sink.at.lock().unwrap().unwrap().elapsed();
+    eprintln!("cancelled during chunk 2: returned after {waited:.2?}");
+    assert!(waited < std::time::Duration::from_secs(1), "cancellation took {waited:?}");
+}

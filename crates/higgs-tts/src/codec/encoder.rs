@@ -160,7 +160,7 @@ impl Weights {
         let n = self.config.n_codebooks;
         let mut residual = fused.contiguous()?;
         let mut codes = vec![0i32; frames * n];
-        for (q, quant) in self.codec.quant.iter().enumerate() {
+        for (q, quant) in self.codec.decoder.quant.iter().enumerate() {
             let z = quant.project_in.forward(&residual)?; // [T, 64]
             let cb = &quant.codebook; // [1024, 64]
             // Nearest entry in squared error, expanded:

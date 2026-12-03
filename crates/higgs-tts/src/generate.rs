@@ -2,9 +2,15 @@
 //! the codebooks that have not started yet, stop six steps after EOC on
 //! codebook 0, then realign the steps into Audio Frames. On top of the
 //! single-prompt loop, `synthesize_text` chunks a long target into
-//! sentences and chains the chunks under one voice.
+//! sentences and chains the chunks under one voice, decoding each on the
+//! CPU beside the next chunk's generation where a CPU decoder exists.
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Result};
+use std::collections::VecDeque;
+use std::sync::{mpsc, Mutex};
+use std::sync::mpsc::{Receiver, Sender};
+use std::thread::{self, ScopedJoinHandle, Scope};
+use std::time::{Duration, Instant};
 
 use crate::audio::{join_chunks, trim_silence, CHUNK_FADE_MS, CHUNK_GAP_MS, SILENCE_DB};
 use crate::backbone::ReferenceCodes;
@@ -12,7 +18,7 @@ use crate::chunk::{split_chunks, DEFAULT_CHUNK_TOKENS};
 use crate::delayed::{restore, BOC, EOC};
 use crate::prompt::{build_prompt, Reference};
 use crate::tokenizer::HiggsTokenizer;
-use crate::weights::Weights;
+use crate::weights::{Decoder, Weights};
 use crate::EncodedReference;
 use tts_common::{CancelFlag, Progress, ProgressSink};
 
@@ -150,10 +156,11 @@ impl Weights {
         Ok(Generated { codes, frames })
     }
 
-    /// Acoustic decoding of a finished Generation, untrimmed.
+    /// Acoustic decoding of a finished Generation, untrimmed: through the
+    /// CPU copy when there is one, else on the model device.
     pub fn decode_generated(&self, generated: &Generated, sink: &dyn ProgressSink) -> Result<Vec<f32>> {
         sink.progress(Progress::Decoding { chunk: 1, total: 1, frames_total: generated.frames });
-        let pcm = self.decode_acoustic(&generated.codes, generated.frames)?;
+        let pcm = self.decoder().decode(&generated.codes, generated.frames, None)?;
         sink.progress(Progress::Done {
             frames: generated.frames,
             seconds: pcm.len() as f32 / self.config.sample_rate as f32,
@@ -161,10 +168,23 @@ impl Weights {
         Ok(pcm)
     }
 
+    /// The acoustic decoder the pipeline decodes with.
+    fn decoder(&self) -> &Decoder {
+        self.cpu_decoder.as_ref().unwrap_or(&self.codec.decoder)
+    }
+
+    fn trimmed(&self, pcm: Vec<f32>) -> Vec<f32> {
+        trim_silence(&pcm, self.config.sample_rate, SILENCE_DB).to_vec()
+    }
+
     /// Long-form synthesis: split `text` into sentence chunks of at most
     /// [`DEFAULT_CHUNK_TOKENS`] tokens, generate and decode each one, trim
     /// its edges and join them. Without a `voice` the first chunk's codes
     /// and text become the reference for the rest, so the voice stays put.
+    ///
+    /// With a CPU decoder (Metal) chunk i decodes on a thread while chunk
+    /// i+1 generates: the decode's `Decoding` is reported as soon as it
+    /// lands, and the wave is collected before chunk i+2 starts.
     pub fn synthesize_text(
         &self,
         tok: &HiggsTokenizer,
@@ -182,62 +202,148 @@ impl Weights {
             sink.log(&format!("[higgs] text split into {total} chunks"));
         }
         let n = self.config.n_codebooks;
-        let mut anchor: Option<EncodedReference> = None;
-        let mut first_chunk = Generated { codes: Vec::new(), frames: 0 };
-        let mut frames = 0;
-        let mut waves: Vec<Vec<f32>> = Vec::with_capacity(total);
-        for (i, chunk) in chunks.iter().enumerate() {
-            if cancel.is_cancelled() {
-                bail!("cancelled");
-            }
-            let voice = match voice {
-                Some(v) => Some(v),
-                None => anchor.as_ref().map(|a| VoiceRef { codes: a, transcript: Some(chunks[0].as_str()) }),
-            };
-            let prompt = build_prompt(
-                tok,
-                chunk,
-                Reference {
-                    transcript: voice.and_then(|v| v.transcript),
-                    audio_slots: voice.map(|v| v.codes.frames + n - 1),
-                },
-            )?;
-            let chunk_sink = ChunkSink { inner: sink, chunk: i + 1, total };
-            chunk_sink.log(&format!("[higgs] chunk {}/{total}: {} prompt positions", i + 1, prompt.len()));
-            let generated = self.generate(&prompt, voice.map(|v| v.codes.reference()), params, cancel, &chunk_sink)?;
-            let pcm = self.decode_generated(&generated, &chunk_sink)?;
-            if cancel.is_cancelled() {
-                bail!("cancelled");
-            }
-            frames += generated.frames;
-            waves.push(trim_silence(&pcm, self.config.sample_rate, SILENCE_DB).to_vec());
-            if i == 0 {
-                if total > 1 && voice.is_none() {
-                    anchor = Some(EncodedReference { codes: generated.codes.clone(), frames: generated.frames });
+        let cpu_decoder = self.cpu_decoder.as_ref();
+        let queue = Mutex::new(DecodeQueue::new());
+        // The scope joins an in-flight decode before an error (cancellation
+        // included) leaves; the decoder checks the flag between blocks.
+        thread::scope(|scope| -> Result<Synthesized> {
+            let mut anchor: Option<EncodedReference> = None;
+            let mut first_chunk = Generated { codes: Vec::new(), frames: 0 };
+            let mut frames = 0;
+            let mut waves: Vec<Vec<f32>> = Vec::with_capacity(total);
+            let mut pending: Option<ScopedJoinHandle<'_, ()>> = None;
+            for (i, chunk) in chunks.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    bail!("cancelled");
                 }
-                first_chunk = generated;
+                let voice = match voice {
+                    Some(v) => Some(v),
+                    None => anchor.as_ref().map(|a| VoiceRef { codes: a, transcript: Some(chunks[0].as_str()) }),
+                };
+                let prompt = build_prompt(
+                    tok,
+                    chunk,
+                    Reference {
+                        transcript: voice.and_then(|v| v.transcript),
+                        audio_slots: voice.map(|v| v.codes.frames + n - 1),
+                    },
+                )?;
+                let chunk_sink = ChunkSink { inner: sink, chunk: i + 1, total, queue: &queue };
+                chunk_sink.log(&format!("[higgs] chunk {}/{total}: {} prompt positions", i + 1, prompt.len()));
+                let generated =
+                    self.generate(&prompt, voice.map(|v| v.codes.reference()), params, cancel, &chunk_sink)?;
+                if cancel.is_cancelled() {
+                    bail!("cancelled");
+                }
+                frames += generated.frames;
+                match cpu_decoder {
+                    Some(decoder) => {
+                        if let Some(p) = pending.take() {
+                            waves.push(self.trimmed(queue.lock().unwrap().collect(p, sink, total)?));
+                        }
+                        pending = Some(queue.lock().unwrap().spawn(scope, decoder, &generated, i + 1, cancel));
+                    }
+                    None => {
+                        let pcm = self.decode_generated(&generated, &chunk_sink)?;
+                        waves.push(self.trimmed(pcm));
+                    }
+                }
+                if i == 0 {
+                    if total > 1 && voice.is_none() {
+                        anchor = Some(EncodedReference { codes: generated.codes.clone(), frames: generated.frames });
+                    }
+                    first_chunk = generated;
+                }
             }
-        }
-        let samples = join_chunks(&waves, self.config.sample_rate, CHUNK_GAP_MS, CHUNK_FADE_MS);
-        sink.progress(Progress::Done {
-            frames,
-            seconds: samples.len() as f32 / self.config.sample_rate as f32,
+            if let Some(p) = pending.take() {
+                waves.push(self.trimmed(queue.lock().unwrap().collect(p, sink, total)?));
+            }
+            let samples = join_chunks(&waves, self.config.sample_rate, CHUNK_GAP_MS, CHUNK_FADE_MS);
+            sink.progress(Progress::Done {
+                frames,
+                seconds: samples.len() as f32 / self.config.sample_rate as f32,
+            });
+            Ok(Synthesized { samples, frames, first_chunk })
+        })
+    }
+}
+
+struct Decoded {
+    chunk: usize,
+    frames: usize,
+    elapsed: Duration,
+    pcm: Result<Vec<f32>>,
+}
+
+/// Decodes running on CPU threads send their PCM here; `poll` reports the
+/// ones that landed since the last call.
+struct DecodeQueue {
+    tx: Sender<Decoded>,
+    rx: Receiver<Decoded>,
+    finished: VecDeque<Decoded>,
+}
+
+impl DecodeQueue {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self { tx, rx, finished: VecDeque::new() }
+    }
+
+    fn spawn<'s>(
+        &self,
+        scope: &'s Scope<'s, '_>,
+        decoder: &'s Decoder,
+        generated: &Generated,
+        chunk: usize,
+        cancel: &'s CancelFlag,
+    ) -> ScopedJoinHandle<'s, ()> {
+        let tx = self.tx.clone();
+        let (codes, frames) = (generated.codes.clone(), generated.frames);
+        let handle = scope.spawn(move || {
+            let t0 = Instant::now();
+            let pcm = decoder.decode(&codes, frames, Some(cancel));
+            let _ = tx.send(Decoded { chunk, frames, elapsed: t0.elapsed(), pcm });
         });
-        Ok(Synthesized { samples, frames, first_chunk })
+        handle
+    }
+
+    fn poll(&mut self, sink: &dyn ProgressSink, total: usize) {
+        while let Ok(d) = self.rx.try_recv() {
+            match &d.pcm {
+                Ok(_) => {
+                    sink.log(&format!(
+                        "[higgs] chunk {}/{total} decoded on the cpu in {:.2?}",
+                        d.chunk, d.elapsed
+                    ));
+                    sink.progress(Progress::Decoding { chunk: d.chunk, total, frames_total: d.frames });
+                }
+                Err(e) => sink.log(&format!("[higgs] chunk {}/{total} decode failed: {e}", d.chunk)),
+            }
+            self.finished.push_back(d);
+        }
+    }
+
+    /// Waits for a spawned decode and returns its PCM.
+    fn collect(&mut self, handle: ScopedJoinHandle<'_, ()>, sink: &dyn ProgressSink, total: usize) -> Result<Vec<f32>> {
+        handle.join().map_err(|_| anyhow!("decoder thread panicked"))?;
+        self.poll(sink, total);
+        self.finished.pop_front().expect("a joined decode has sent its result").pcm
     }
 }
 
 /// Relabels the single-chunk progress of `generate`/`decode_generated` as
-/// chunk `chunk` of `total` and holds back their `Done` (the chunk loop
-/// emits one for the whole text).
+/// chunk `chunk` of `total`, reports the decodes that land meanwhile, and
+/// holds back their `Done` (the chunk loop emits one for the whole text).
 struct ChunkSink<'a> {
     inner: &'a dyn ProgressSink,
     chunk: usize,
     total: usize,
+    queue: &'a Mutex<DecodeQueue>,
 }
 
 impl ProgressSink for ChunkSink<'_> {
     fn progress(&self, p: Progress) {
+        self.queue.lock().unwrap().poll(self.inner, self.total);
         let (chunk, total) = (self.chunk, self.total);
         let relabelled = match p {
             Progress::Prefill { tokens, .. } => Progress::Prefill { chunk, total, tokens },
@@ -252,6 +358,7 @@ impl ProgressSink for ChunkSink<'_> {
     }
 
     fn log(&self, msg: &str) {
+        self.queue.lock().unwrap().poll(self.inner, self.total);
         self.inner.log(msg)
     }
 }

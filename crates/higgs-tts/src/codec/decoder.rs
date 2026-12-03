@@ -11,19 +11,30 @@
 
 use anyhow::{anyhow, bail, Result};
 use candle_core::Tensor;
+use tts_common::CancelFlag;
 
 use super::ops::{add_bias, conv1d, res_unit, snake};
 use crate::config::{HiggsConfig, HOP_LENGTH};
-use crate::weights::{AcDecBlock, ConvT1d, Weights};
+use crate::weights::{AcDecBlock, ConvT1d, Decoder, Weights};
 
 impl Weights {
+    /// Acoustic decoding on the model device; see [`Decoder::decode`]. The
+    /// pipeline (`decode_generated`) prefers the CPU copy when there is one.
+    pub fn decode_acoustic(&self, codes: &[i32], frames: usize) -> Result<Vec<f32>> {
+        self.codec.decoder.decode(codes, frames, None)
+    }
+}
+
+impl Decoder {
     /// Decode interleaved code indices (`codes[t * n + c]`, `n` codebooks)
-    /// to `frames * HOP_LENGTH` samples at 24 kHz, each in [-1, 1].
+    /// to `frames * HOP_LENGTH` samples at 24 kHz, each in [-1, 1]. Stops
+    /// with "cancelled" before the next residual unit once `cancel` (if
+    /// given) is set.
     ///
     /// Ids outside a codebook's range (BOC/EOC = 1024/1025, delay-pattern
     /// leftovers) decode as entry 0.
-    pub fn decode_acoustic(&self, codes: &[i32], frames: usize) -> Result<Vec<f32>> {
-        let n = self.config.n_codebooks;
+    pub fn decode(&self, codes: &[i32], frames: usize, cancel: Option<&CancelFlag>) -> Result<Vec<f32>> {
+        let n = self.n_codebooks;
         if frames == 0 {
             bail!("decode: no frames");
         }
@@ -34,14 +45,14 @@ impl Weights {
             );
         }
 
-        let quantized = self.rvq_dequantize(codes, frames)?; // [T, 1024]
-        let x = self.codec.fc2.forward(&quantized)?; // [T, 256]
+        let quantized = self.dequantize(codes, frames)?; // [T, 1024]
+        let x = self.fc2.forward(&quantized)?; // [T, 256]
         let mut x = x.transpose(0, 1)?.unsqueeze(0)?.contiguous()?; // [1, 256, T]
 
-        let ac = &self.codec.ac_dec;
+        let ac = &self.ac_dec;
         x = conv1d(&x, &ac.conv1, 3, 1)?;
         for (b, block) in ac.blocks.iter().enumerate() {
-            x = decode_block(&x, block, HiggsConfig::AC_STRIDE[b])?;
+            x = decode_block(&x, block, HiggsConfig::AC_STRIDE[b], cancel)?;
         }
         x = snake(&x, &ac.snake1.alpha)?;
         x = conv1d(&x, &ac.conv2, 3, 1)?;
@@ -59,10 +70,10 @@ impl Weights {
 
     /// Sum of `project_out(embed(code))` over the codebooks — no
     /// normalization, matching the reference decoder.
-    fn rvq_dequantize(&self, codes: &[i32], frames: usize) -> Result<Tensor> {
-        let n = self.config.n_codebooks;
+    fn dequantize(&self, codes: &[i32], frames: usize) -> Result<Tensor> {
+        let n = self.n_codebooks;
         let mut acc: Option<Tensor> = None;
-        for (c, quant) in self.codec.quant.iter().enumerate() {
+        for (c, quant) in self.quant.iter().enumerate() {
             let entries = quant.codebook.dims()[0];
             let ids: Vec<u32> = (0..frames)
                 .map(|t| match codes[t * n + c] {
@@ -82,10 +93,13 @@ impl Weights {
     }
 }
 
-fn decode_block(x: &Tensor, block: &AcDecBlock, stride: usize) -> Result<Tensor> {
+fn decode_block(x: &Tensor, block: &AcDecBlock, stride: usize, cancel: Option<&CancelFlag>) -> Result<Tensor> {
     let mut y = snake(x, &block.snake.alpha)?;
     y = conv_transposed(&y, &block.conv_t, stride)?;
     for (unit, res) in block.res.iter().enumerate() {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            bail!("cancelled");
+        }
         y = res_unit(&y, res, 3usize.pow(unit as u32), false)?;
     }
     Ok(y)

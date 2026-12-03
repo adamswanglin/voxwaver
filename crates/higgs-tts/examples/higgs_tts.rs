@@ -90,29 +90,27 @@ struct StderrProgress(Instant);
 
 impl ProgressSink for StderrProgress {
     fn progress(&self, p: Progress) {
+        let at = self.0.elapsed().as_secs_f64();
         match p {
-            Progress::Chunks { total } => eprintln!("[higgs] text split into {total} chunks"),
+            Progress::Chunks { total } => eprintln!("[{at:7.2}s] text split into {total} chunks"),
             Progress::Prefill { chunk, total, tokens } => {
-                eprintln!("[higgs] chunk {chunk}/{total}: prefilling {tokens} tokens")
+                eprintln!("[{at:7.2}s] chunk {chunk}/{total}: prefilling {tokens} tokens")
             }
             Progress::Generating { chunk, total, frames, .. } => {
-                eprintln!("[higgs] chunk {chunk}/{total}: generated {frames} frames")
+                eprintln!("[{at:7.2}s] chunk {chunk}/{total}: generated {frames} frames")
             }
             Progress::Decoding { chunk, total, frames_total } => {
-                eprintln!("[higgs] chunk {chunk}/{total}: decoding {frames_total} frames")
+                eprintln!("[{at:7.2}s] chunk {chunk}/{total}: decoding {frames_total} frames")
             }
             Progress::Done { frames, seconds } => {
-                eprintln!(
-                    "[higgs] {frames} frames ({seconds:.2}s audio) in {:.2}s",
-                    self.0.elapsed().as_secs_f64()
-                );
+                eprintln!("[{at:7.2}s] {frames} frames ({seconds:.2}s audio)")
             }
             _ => {}
         }
     }
 
     fn log(&self, msg: &str) {
-        eprintln!("{msg}");
+        eprintln!("[{:7.2}s] {msg}", self.0.elapsed().as_secs_f64());
     }
 }
 

@@ -675,6 +675,11 @@ pub struct Weights {
     pub device: Device,
     pub backbone: Backbone,
     pub codec: Codec,
+    /// A second acoustic decoder on the CPU, loaded when the model is on
+    /// Metal: `decode_generated` and the chunk loop decode through it, so a
+    /// chunk's decode runs beside the next chunk's generation (and the CPU
+    /// is the faster decoder). `decode_acoustic` stays on `device`.
+    pub cpu_decoder: Option<Decoder>,
     /// Run attention through the fused kernels where the device has them
     /// (Metal: the vector kernel for a step, the tiled one for a prefill
     /// block); `false` forces the explicit path for parity checks.
@@ -824,13 +829,21 @@ pub struct SemConv {
 pub struct Codec {
     pub fc: Linear,
     pub fc1: Linear,
-    pub fc2: Linear,
-    pub quant: Vec<Quantizer>,
-    pub ac_dec: AcDecoder,
+    pub decoder: Decoder,
     pub ac_enc: AcEncoder,
     pub sem: Sem,
     pub enc_sem: SemConv,
     pub dec_sem: SemConv,
+}
+
+/// The acoustic decoder half of the codec — the RVQ quantizers, `fc2` and
+/// the BigVGAN stack — kept together so a second copy can live on the CPU.
+pub struct Decoder {
+    pub n_codebooks: usize,
+    pub device: Device,
+    pub quant: Vec<Quantizer>,
+    pub fc2: Linear,
+    pub ac_dec: AcDecoder,
 }
 
 // ---- loading ---------------------------------------------------------------------
@@ -986,8 +999,8 @@ impl Layer {
     }
 }
 
-impl Codec {
-    fn build(cfg: &HiggsConfig, parts: &mut Parts) -> Result<Self> {
+impl Decoder {
+    fn build(cfg: &HiggsConfig, parts: &mut Parts, device: &Device) -> Result<Self> {
         let quant = (0..cfg.n_codebooks)
             .map(|k| {
                 Ok(Quantizer {
@@ -997,7 +1010,7 @@ impl Codec {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let dec_blocks = (0..HiggsConfig::AC_BLOCKS)
+        let blocks = (0..HiggsConfig::AC_BLOCKS)
             .map(|b| {
                 let p = format!("codec.ac_dec.block.{b}");
                 Ok(AcDecBlock {
@@ -1007,6 +1020,24 @@ impl Codec {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            n_codebooks: cfg.n_codebooks,
+            device: device.clone(),
+            quant,
+            fc2: parts.linear("codec.fc2")?,
+            ac_dec: AcDecoder {
+                conv1: parts.conv1d("codec.ac_dec.conv1")?,
+                snake1: parts.snake("codec.ac_dec.snake1")?,
+                blocks,
+                conv2: parts.conv1d("codec.ac_dec.conv2")?,
+            },
+        })
+    }
+}
+
+impl Codec {
+    fn build(cfg: &HiggsConfig, parts: &mut Parts, device: &Device) -> Result<Self> {
+        let decoder = Decoder::build(cfg, parts, device)?;
         let enc_blocks = (0..HiggsConfig::AC_BLOCKS)
             .map(|b| {
                 let p = format!("codec.ac_enc.block.{b}");
@@ -1017,12 +1048,6 @@ impl Codec {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let ac_dec = AcDecoder {
-            conv1: parts.conv1d("codec.ac_dec.conv1")?,
-            snake1: parts.snake("codec.ac_dec.snake1")?,
-            blocks: dec_blocks,
-            conv2: parts.conv1d("codec.ac_dec.conv2")?,
-        };
         let ac_enc = AcEncoder {
             conv1: parts.conv1d("codec.ac_enc.conv1")?,
             snake1: parts.snake("codec.ac_enc.snake1")?,
@@ -1090,9 +1115,7 @@ impl Codec {
         Ok(Self {
             fc: parts.linear("codec.fc")?,
             fc1: parts.linear("codec.fc1")?,
-            fc2: parts.linear("codec.fc2")?,
-            quant,
-            ac_dec,
+            decoder,
             ac_enc,
             sem,
             enc_sem,
@@ -1143,11 +1166,73 @@ pub fn load(path: &Path, device: &Device, sink: &dyn ProgressSink) -> Result<Wei
     sink.log(&format!("all tensors loaded in {:.2?}", t0.elapsed()));
 
     let backbone = Backbone::build(&config, &mut parts)?;
-    let codec = Codec::build(&config, &mut parts)?;
+    let codec = Codec::build(&config, &mut parts, device)?;
     if !parts.map.is_empty() {
         bail!("tensors loaded but never placed: {:?}", parts.map.keys().collect::<Vec<_>>());
     }
-    Ok(Weights { config, device: device.clone(), backbone, codec, fused_attention: true })
+    let cpu_decoder = if device.is_metal() {
+        Some(load_cpu_decoder(&config, &plan, &content, &mut reader, sink)?)
+    } else {
+        None
+    };
+    Ok(Weights { config, device: device.clone(), backbone, codec, cpu_decoder, fused_attention: true })
+}
+
+/// Whether the slot belongs to the acoustic decoder (see [`Decoder`]).
+fn is_decoder_slot(slot: &Slot) -> bool {
+    matches!(
+        slot,
+        Slot::Codec(
+            CodecSlot::Fc2Weight
+                | CodecSlot::Fc2Bias
+                | CodecSlot::QuantProjectInWeight(_)
+                | CodecSlot::QuantProjectInBias(_)
+                | CodecSlot::QuantProjectOutWeight(_)
+                | CodecSlot::QuantProjectOutBias(_)
+                | CodecSlot::QuantCodebook(_)
+                | CodecSlot::AcDecConv1Weight
+                | CodecSlot::AcDecConv1Bias
+                | CodecSlot::AcDecConv2Weight
+                | CodecSlot::AcDecConv2Bias
+                | CodecSlot::AcDecSnake1Alpha
+                | CodecSlot::AcDecBlock(..)
+        )
+    )
+}
+
+/// The decoder's tensors of the plan, read once more onto the CPU for
+/// [`Weights::cpu_decoder`].
+fn load_cpu_decoder(
+    cfg: &HiggsConfig,
+    plan: &[TensorPlan],
+    content: &Content,
+    reader: &mut BufReader<std::fs::File>,
+    sink: &dyn ProgressSink,
+) -> Result<Decoder> {
+    let t0 = Instant::now();
+    let mut parts = Parts::default();
+    let mut file_bytes = 0usize;
+    for p in plan {
+        if !is_decoder_slot(&p.slot) {
+            continue;
+        }
+        let info = &content.tensor_infos[&p.name];
+        file_bytes += info.shape.elem_count() * info.ggml_dtype.type_size() / info.ggml_dtype.block_size();
+        let qt = content.tensor(reader, &p.name, &Device::Cpu).with_context(|| format!("reading tensor {}", p.name))?;
+        let loaded = Loaded::from(qt, p, &Device::Cpu)?;
+        parts.map.insert(p.name.clone(), loaded);
+    }
+    let decoder = Decoder::build(cfg, &mut parts, &Device::Cpu)?;
+    if !parts.map.is_empty() {
+        bail!("decoder tensors loaded but never placed: {:?}", parts.map.keys().collect::<Vec<_>>());
+    }
+    sink.log(&format!(
+        "cpu decoder loaded in {:.2?}: {} tensors, {:.0} MB as stored",
+        t0.elapsed(),
+        plan.iter().filter(|p| is_decoder_slot(&p.slot)).count(),
+        file_bytes as f64 / 1e6
+    ));
+    Ok(decoder)
 }
 
 #[cfg(test)]
@@ -1178,6 +1263,24 @@ mod tests {
         assert_eq!(find("codec.ac_dec.conv2.weight").raw_shape(), vec![32, 7]);
         assert_eq!(find("codec.ac_dec.conv2.weight").shape, vec![1, 32, 7]);
         assert_eq!(find("blk.0.attn_q.weight").raw_shape(), vec![4096, 2560]);
+    }
+
+    /// The CPU decoder reads what the slots mark, which is the decoder's
+    /// tensor families by name, minus the codebooks' training state.
+    #[test]
+    fn decoder_slots_are_the_decoder_tensors() {
+        let p = plan(&HiggsConfig::default()).unwrap();
+        let by_slot: BTreeSet<&str> = p.iter().filter(|t| is_decoder_slot(&t.slot)).map(|t| t.name.as_str()).collect();
+        let by_name: BTreeSet<&str> = p
+            .iter()
+            .filter(|t| {
+                !matches!(t.slot, Slot::Ignored)
+                    && ["codec.quant.", "codec.fc2.", "codec.ac_dec."].iter().any(|f| t.name.starts_with(f))
+            })
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(by_slot, by_name);
+        assert_eq!(by_slot.len(), 152, "8 quantizers × 5 + fc2 × 2 + ac_dec × 110");
     }
 
     #[test]
