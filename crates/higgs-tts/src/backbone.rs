@@ -102,6 +102,15 @@ impl KvCache {
         self.max_ctx
     }
 
+    /// Keeps the first `len` positions and drops the rest, so a shared
+    /// prefix can be continued again: the next prefill overwrites them.
+    pub fn rewind(&mut self, len: usize) -> Result<()> {
+        ensure!(len <= self.len, "cannot rewind to {len} positions: the cache holds {}", self.len);
+        self.len = len;
+        self.written = len;
+        Ok(())
+    }
+
     /// Append `t` positions of `[t, kv heads, head dim]` F16 K and V.
     fn push(&mut self, layer: usize, k: Tensor, v: Tensor) -> Result<()> {
         let k = k.transpose(0, 1)?.contiguous()?; // [kv heads, t, hd]

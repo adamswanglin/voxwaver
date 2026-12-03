@@ -2,10 +2,12 @@
 //! the codebooks that have not started yet, stop six steps after EOC on
 //! codebook 0, then realign the steps into Audio Frames. On top of the
 //! single-prompt loop, `synthesize_text` chunks a long target into
-//! sentences and chains the chunks under one voice, decoding each on the
+//! sentences and chains the chunks under one voice: every chunk that clones
+//! the reference continues one shared prefix of it, and each decodes on the
 //! CPU beside the next chunk's generation where a CPU decoder exists.
 
 use anyhow::{anyhow, bail, ensure, Result};
+use candle_core::Tensor;
 use std::collections::VecDeque;
 use std::sync::{mpsc, Mutex};
 use std::sync::mpsc::{Receiver, Sender};
@@ -13,10 +15,10 @@ use std::thread::{self, ScopedJoinHandle, Scope};
 use std::time::{Duration, Instant};
 
 use crate::audio::{join_chunks, trim_silence, CHUNK_FADE_MS, CHUNK_GAP_MS, SILENCE_DB};
-use crate::backbone::ReferenceCodes;
+use crate::backbone::{KvCache, ReferenceCodes};
 use crate::chunk::{split_chunks, DEFAULT_CHUNK_TOKENS};
 use crate::delayed::{restore, BOC, EOC};
-use crate::prompt::{build_prompt, Reference};
+use crate::prompt::{build_prompt, layout_prefix, layout_target, Reference};
 use crate::tokenizer::HiggsTokenizer;
 use crate::weights::{Decoder, Weights};
 use crate::EncodedReference;
@@ -196,6 +198,12 @@ impl Weights {
     /// its edges and join them. Without a `voice` the first chunk's codes
     /// and text become the reference for the rest, so the voice stays put.
     ///
+    /// Every chunk that clones the reference continues one shared prefix
+    /// (the control tokens, the reference text and audio): prefilled once,
+    /// it is reused by rewinding the cache, so each chunk prefills only its
+    /// own text target. A single chunk, and chunk 0 without a voice, run as
+    /// one plain prompt.
+    ///
     /// With a CPU decoder (Metal) chunk i decodes on a thread while chunk
     /// i+1 generates: the decode's `Decoding` is reported as soon as it
     /// lands, and the wave is collected before chunk i+2 starts.
@@ -218,10 +226,15 @@ impl Weights {
         let n = self.config.n_codebooks;
         let cpu_decoder = self.cpu_decoder.as_ref();
         let queue = Mutex::new(DecodeQueue::new());
+        let targets: Vec<Vec<i32>> = chunks
+            .iter()
+            .map(|chunk| Ok(layout_target(tok.controls(), &tok.encode(chunk)?)))
+            .collect::<Result<_>>()?;
         // The scope joins an in-flight decode before an error (cancellation
         // included) leaves; the decoder checks the flag between residual units.
         thread::scope(|scope| -> Result<Synthesized> {
             let mut anchor: Option<EncodedReference> = None;
+            let mut prefix: Option<Prefix> = None;
             let mut first_chunk = Generated { codes: Vec::new(), frames: 0 };
             let mut frames = 0;
             let mut waves: Vec<Vec<f32>> = Vec::with_capacity(total);
@@ -230,22 +243,35 @@ impl Weights {
                 if cancel.is_cancelled() {
                     bail!("cancelled");
                 }
-                let voice = match voice {
-                    Some(v) => Some(v),
-                    None => anchor.as_ref().map(|a| VoiceRef { codes: a, transcript: Some(chunks[0].as_str()) }),
-                };
-                let prompt = build_prompt(
-                    tok,
-                    chunk,
-                    Reference {
-                        transcript: voice.and_then(|v| v.transcript),
-                        audio_slots: voice.map(|v| v.codes.frames + n - 1),
-                    },
-                )?;
                 let chunk_sink = ChunkSink { inner: sink, chunk: i + 1, total, queue: &queue };
-                chunk_sink.log(&format!("[higgs] chunk {}/{total}: {} prompt positions", i + 1, prompt.len()));
-                let generated =
-                    self.generate(&prompt, voice.map(|v| v.codes.reference()), params, cancel, &chunk_sink)?;
+                let generated = if total > 1 && (voice.is_some() || i > 0) {
+                    let first_use = prefix.is_none();
+                    if first_use {
+                        let reference = voice.unwrap_or_else(|| VoiceRef {
+                            codes: anchor.as_ref().expect("chunk 0 became the reference"),
+                            transcript: Some(chunks[0].as_str()),
+                        });
+                        prefix = Some(self.prefill_prefix(tok, reference, &targets, i, params, &chunk_sink)?);
+                    }
+                    let prefix = prefix.as_mut().expect("prefilled above");
+                    let positions = if first_use { prefix.len + targets[i].len() } else { targets[i].len() };
+                    chunk_sink.log(&format!("[higgs] chunk {}/{total}: {positions} prompt positions", i + 1));
+                    if !first_use {
+                        chunk_sink.progress(Progress::Prefill { chunk: 1, total: 1, tokens: positions });
+                    }
+                    self.continue_from(prefix, &targets[i], params, cancel, &chunk_sink)?
+                } else {
+                    let prompt = build_prompt(
+                        tok,
+                        chunk,
+                        Reference {
+                            transcript: voice.and_then(|v| v.transcript),
+                            audio_slots: voice.map(|v| v.codes.frames + n - 1),
+                        },
+                    )?;
+                    chunk_sink.log(&format!("[higgs] chunk {}/{total}: {} prompt positions", i + 1, prompt.len()));
+                    self.generate(&prompt, voice.map(|v| v.codes.reference()), params, cancel, &chunk_sink)?
+                };
                 if cancel.is_cancelled() {
                     bail!("cancelled");
                 }
@@ -283,6 +309,59 @@ impl Weights {
             Ok(Synthesized { samples, frames, first_chunk })
         })
     }
+
+    /// Prefills the shared prefix of `voice` — the control tokens, its
+    /// transcript and Reference Audio — into a cache with room for the
+    /// longest target. `chunk`, the first to continue from the prefix,
+    /// reports its prefill as prefix plus own target through `sink`.
+    fn prefill_prefix(
+        &self,
+        tok: &HiggsTokenizer,
+        voice: VoiceRef<'_>,
+        targets: &[Vec<i32>],
+        chunk: usize,
+        params: &SampleParams,
+        sink: &dyn ProgressSink,
+    ) -> Result<Prefix> {
+        let transcript = match voice.transcript {
+            Some(transcript) => Some(tok.encode(transcript)?),
+            None => None,
+        };
+        let ids = layout_prefix(
+            tok.controls(),
+            transcript.as_deref(),
+            Some(voice.codes.frames + self.config.n_codebooks - 1),
+        );
+        let longest = targets.iter().map(Vec::len).max().unwrap_or(0);
+        sink.progress(Progress::Prefill { chunk: 1, total: 1, tokens: ids.len() + targets[chunk].len() });
+        let started = Instant::now();
+        let mut cache = KvCache::new(&self.config, ids.len() + longest + params.max_new_tokens, &self.device)?;
+        self.prefill(&ids, Some(voice.codes.reference()), &mut cache)?;
+        sink.log(&format!("[higgs] shared prefix: {} positions in {:.2?}", ids.len(), started.elapsed()));
+        Ok(Prefix { cache, len: ids.len() })
+    }
+
+    /// Generates one chunk from the shared prefix: rewinds the cache to it,
+    /// prefills only the chunk's text target and samples.
+    fn continue_from(
+        &self,
+        prefix: &mut Prefix,
+        target: &[i32],
+        params: &SampleParams,
+        cancel: &CancelFlag,
+        sink: &dyn ProgressSink,
+    ) -> Result<Generated> {
+        prefix.cache.rewind(prefix.len)?;
+        let logits = self.prefill(target, None, &mut prefix.cache)?;
+        self.sample(logits, &mut prefix.cache, params, cancel, sink)
+    }
+}
+
+/// The prefix every chunk cloning one reference continues from: its KV in
+/// `cache` up to `len`; the positions after it are rewritten per chunk.
+struct Prefix {
+    cache: KvCache,
+    len: usize,
 }
 
 struct Decoded {

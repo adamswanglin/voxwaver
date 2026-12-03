@@ -125,6 +125,41 @@ fn step_appends_one_frame_to_the_cache() {
     }
 }
 
+/// A shared prefix is continued more than once: after `rewind` a second
+/// target prefills as if the first had never been written (repeating the
+/// first target's logits exactly when it runs again), and prefix + target
+/// lands on the one-shot logits of the whole prompt.
+#[test]
+fn a_rewound_cache_continues_the_prefix_like_a_one_shot_prefill() {
+    let Some(path) = model_path() else { return };
+    let weights = load(&path, &Device::Cpu, &NullSink).unwrap();
+    let device = Device::Cpu;
+    let prefix = [TTS, TEXT, 9707, 13];
+    let a = [AUDIO, TTS, TEXT, 100, 101, 102, AUDIO];
+    let b = [AUDIO, TTS, TEXT, 200, 201, AUDIO];
+    let one_shot = |ids: &[i32]| -> candle_core::Tensor {
+        let mut cache = KvCache::new(&weights.config, ids.len(), &device).unwrap();
+        weights.prefill(ids, None, &mut cache).unwrap()
+    };
+    let mut whole = prefix.to_vec();
+    whole.extend_from_slice(&a);
+    let expected = one_shot(&whole).to_vec2::<f32>().unwrap();
+
+    let mut cache = KvCache::new(&weights.config, prefix.len() + a.len(), &device).unwrap();
+    weights.prefill(&prefix, None, &mut cache).unwrap();
+    let first = weights.prefill(&a, None, &mut cache).unwrap().to_vec2::<f32>().unwrap();
+    cache.rewind(prefix.len()).unwrap();
+    assert_eq!(cache.len(), prefix.len());
+    weights.prefill(&b, None, &mut cache).unwrap();
+    cache.rewind(prefix.len()).unwrap();
+    let again = weights.prefill(&a, None, &mut cache).unwrap().to_vec2::<f32>().unwrap();
+    assert_eq!(first, again, "the other target must not leak into a repeated one");
+
+    let gap = first.iter().flatten().zip(expected.iter().flatten()).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+    eprintln!("prefix + target vs one-shot prefill: logits max abs {gap:.3e}");
+    assert!(gap < 0.5, "prefix + target strays {gap} from the one-shot prefill");
+}
+
 #[test]
 fn dequantized_matmuls_track_the_quantized_path() {
     let Some(path) = model_path() else { return };

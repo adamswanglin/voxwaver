@@ -55,8 +55,20 @@ pub fn layout(
     audio_slots: Option<usize>,
     text_tokens: &[i32],
 ) -> Vec<i32> {
-    let mut ids = Vec::new();
-    ids.push(controls.tts);
+    let mut ids = layout_prefix(controls, transcript_tokens, audio_slots);
+    ids.extend(layout_target(controls, text_tokens));
+    ids
+}
+
+/// The voice-reference part, `[TTS][REF_TEXT] transcript [REF_AUDIO] slots`:
+/// every chunk that clones one reference continues it, so a long text
+/// prefills it once.
+pub fn layout_prefix(
+    controls: ControlTokens,
+    transcript_tokens: Option<&[i32]>,
+    audio_slots: Option<usize>,
+) -> Vec<i32> {
+    let mut ids = vec![controls.tts];
     if let Some(tokens) = transcript_tokens {
         ids.push(controls.ref_text);
         ids.extend_from_slice(tokens);
@@ -65,7 +77,12 @@ pub fn layout(
         ids.push(controls.ref_audio);
         ids.extend(std::iter::repeat(AUDIO_PLACEHOLDER).take(slots));
     }
-    ids.push(controls.text);
+    ids
+}
+
+/// One chunk's text target, `[TEXT] target [AUDIO]`.
+pub fn layout_target(controls: ControlTokens, text_tokens: &[i32]) -> Vec<i32> {
+    let mut ids = vec![controls.text];
     ids.extend_from_slice(text_tokens);
     ids.push(controls.audio);
     ids
@@ -132,5 +149,15 @@ mod tests {
     fn zero_slots_emit_the_ref_audio_token_without_placeholders() {
         let ids = layout(CONTROLS, None, Some(0), &TARGET);
         assert_eq!(ids, [900, 902, 903, 20, 21, 22, 904]);
+    }
+
+    #[test]
+    fn the_layout_is_the_prefix_followed_by_the_target() {
+        for (transcript, slots) in [(None, None), (Some(&TRANSCRIPT[..]), None), (None, Some(12)), (Some(&TRANSCRIPT[..]), Some(107))] {
+            let mut split = layout_prefix(CONTROLS, transcript, slots);
+            split.extend(layout_target(CONTROLS, &TARGET));
+            assert_eq!(split, layout(CONTROLS, transcript, slots, &TARGET));
+        }
+        assert_eq!(layout_target(CONTROLS, &[]), [903, 904]);
     }
 }

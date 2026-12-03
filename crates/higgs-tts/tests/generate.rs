@@ -132,7 +132,7 @@ impl tts_common::ProgressSink for RecSink {
         use tts_common::Progress::*;
         let label = match p {
             Chunks { total } => format!("chunks:{total}"),
-            Prefill { chunk, total, .. } => format!("prefill:{chunk}/{total}"),
+            Prefill { chunk, total, tokens } => format!("prefill:{chunk}/{total}:{tokens}"),
             Generating { chunk, total, .. } => format!("generating:{chunk}/{total}"),
             Decoding { chunk, total, .. } => format!("decoding:{chunk}/{total}"),
             Done { .. } => "done".to_string(),
@@ -140,6 +140,37 @@ impl tts_common::ProgressSink for RecSink {
         };
         self.0.lock().unwrap().push(label);
     }
+}
+
+/// Position of the first recorded event that starts with `prefix`.
+fn pos(events: &[String], prefix: &str) -> usize {
+    events.iter().position(|e| e.starts_with(prefix)).unwrap_or_else(|| panic!("missing {prefix}: {events:?}"))
+}
+
+/// Positions prefilled for `chunk`, as reported by its `Prefill` event.
+fn prefilled(events: &[String], chunk: usize, total: usize) -> usize {
+    let label = format!("prefill:{chunk}/{total}:");
+    events
+        .iter()
+        .find_map(|e| e.strip_prefix(&label))
+        .unwrap_or_else(|| panic!("missing {label}: {events:?}"))
+        .parse()
+        .unwrap()
+}
+
+/// `[TEXT] <chunk> [AUDIO]` positions of a chunk, as the engine reports them.
+fn target_len(tok: &higgs_tts::HiggsTokenizer, chunk: &str) -> usize {
+    tok.encode(chunk).unwrap().len() + 2
+}
+
+const VOICE_TEXT: &str = "夜幕降临的时候，森林里静悄悄的。";
+
+/// A Voice to clone: a short greedy Generation, as the app caches one.
+fn voice(weights: &higgs_tts::Weights, tok: &higgs_tts::HiggsTokenizer) -> higgs_tts::EncodedReference {
+    let params = SampleParams { temperature: 0.0, max_new_tokens: 40, ..SampleParams::default() };
+    let prompt = higgs_tts::build_prompt(tok, VOICE_TEXT, Default::default()).unwrap();
+    let g = weights.generate(&prompt, None, &params, &CancelFlag::new(), &NullSink).unwrap();
+    higgs_tts::EncodedReference { codes: g.codes, frames: g.frames }
 }
 
 /// Long text goes through the chunk loop: one `Chunks`, per-chunk stages
@@ -160,8 +191,8 @@ fn synthesize_text_chunks_a_long_target_under_one_voice() {
         .unwrap();
     let events = sink.0.lock().unwrap().clone();
     assert_eq!(events[0], "chunks:2");
-    for wanted in ["prefill:1/2", "prefill:2/2", "decoding:1/2", "decoding:2/2"] {
-        assert!(events.contains(&wanted.to_string()), "missing {wanted}: {events:?}");
+    for wanted in ["prefill:1/2:", "prefill:2/2:", "decoding:1/2", "decoding:2/2"] {
+        assert!(events.iter().any(|e| e.starts_with(wanted)), "missing {wanted}: {events:?}");
     }
     assert_eq!(events.iter().filter(|e| e.as_str() == "done").count(), 1, "{events:?}");
     assert_eq!(*events.last().unwrap(), "done");
@@ -222,17 +253,145 @@ fn chunks_decode_beside_the_next_chunk_generation() {
         .unwrap();
     let events = sink.0.lock().unwrap().clone();
     eprintln!("{events:?}");
-    let pos = |label: &str| events.iter().position(|e| e == label).unwrap_or_else(|| panic!("missing {label}"));
     for chunk in 1..=3 {
-        assert!(pos(&format!("generating:{chunk}/3")) < pos(&format!("decoding:{chunk}/3")), "{events:?}");
+        assert!(
+            pos(&events, &format!("generating:{chunk}/3")) < pos(&events, &format!("decoding:{chunk}/3")),
+            "{events:?}"
+        );
     }
     // Chunk 1's decode lands while chunk 2 generates, before chunk 3 starts.
-    let d1 = pos("decoding:1/3");
-    assert!(events[..d1].contains(&"generating:2/3".to_string()), "{events:?}");
-    assert!(d1 < pos("prefill:3/3"), "{events:?}");
+    let d1 = pos(&events, "decoding:1/3");
+    assert!(events[..d1].iter().any(|e| e.starts_with("generating:2/3")), "{events:?}");
+    assert!(d1 < pos(&events, "prefill:3/3"), "{events:?}");
     assert_eq!(events.iter().filter(|e| e.as_str() == "done").count(), 1, "{events:?}");
     assert_eq!(events.last().unwrap(), "done");
     assert!(out.samples.iter().all(|s| s.is_finite()));
+}
+
+/// Without a voice chunk 0 generates bare and becomes the reference; the
+/// chunks after it continue one shared prefix (chunk 0's text and codes):
+/// chunk 2 reports the prefix plus its target, chunk 3 only its target.
+#[test]
+fn later_chunks_prefill_only_their_target_after_a_shared_prefix() {
+    let (Some(path), Some(tokenizer), Ok(device)) = (model_path(), tokenizer_path(), Device::new_metal(0)) else { return };
+    let weights = load(&path, &device, &NullSink).unwrap();
+    let tok = higgs_tts::HiggsTokenizer::load(&tokenizer).unwrap();
+    let chunks = higgs_tts::chunk::split_chunks(&tok, LONGER_TEXT, higgs_tts::DEFAULT_CHUNK_TOKENS).unwrap();
+    assert_eq!(chunks.len(), 3);
+
+    let sink = RecSink::default();
+    let out = weights
+        .synthesize_text(&tok, LONGER_TEXT, None, &SampleParams::default(), &CancelFlag::new(), &sink)
+        .unwrap();
+    let events = sink.0.lock().unwrap().clone();
+    eprintln!("{events:?}");
+    let n = HiggsConfig::default().n_codebooks;
+    let prefix = higgs_tts::prompt::layout_prefix(tok.controls(), Some(&tok.encode(&chunks[0]).unwrap()), Some(out.first_chunk.frames + n - 1));
+    assert_eq!(prefilled(&events, 1, 3), tok.encode(&chunks[0]).unwrap().len() + 3);
+    assert_eq!(prefilled(&events, 2, 3), prefix.len() + target_len(&tok, &chunks[1]));
+    assert_eq!(prefilled(&events, 3, 3), target_len(&tok, &chunks[2]));
+    assert_eq!(events.iter().filter(|e| e.as_str() == "done").count(), 1, "{events:?}");
+    assert_eq!(events.last().unwrap(), "done");
+    assert!(out.samples.iter().all(|s| s.is_finite()));
+}
+
+/// With a voice every chunk clones it: chunk 1 reports the shared prefix
+/// plus its target, chunk 2 only its target.
+#[test]
+fn a_voice_shares_one_prefix_across_chunks() {
+    let (Some(path), Some(tokenizer), Ok(device)) = (model_path(), tokenizer_path(), Device::new_metal(0)) else { return };
+    let weights = load(&path, &device, &NullSink).unwrap();
+    let tok = higgs_tts::HiggsTokenizer::load(&tokenizer).unwrap();
+    let chunks = higgs_tts::chunk::split_chunks(&tok, LONG_TEXT, higgs_tts::DEFAULT_CHUNK_TOKENS).unwrap();
+    assert_eq!(chunks.len(), 2, "{chunks:?}");
+    let voice = voice(&weights, &tok);
+
+    let sink = RecSink::default();
+    let out = weights
+        .synthesize_text(
+            &tok,
+            LONG_TEXT,
+            Some(higgs_tts::VoiceRef { codes: &voice, transcript: Some(VOICE_TEXT) }),
+            &SampleParams::default(),
+            &CancelFlag::new(),
+            &sink,
+        )
+        .unwrap();
+    let events = sink.0.lock().unwrap().clone();
+    eprintln!("{events:?}");
+    let n = HiggsConfig::default().n_codebooks;
+    let prefix = higgs_tts::prompt::layout_prefix(tok.controls(), Some(&tok.encode(VOICE_TEXT).unwrap()), Some(voice.frames + n - 1));
+    assert_eq!(prefilled(&events, 1, 2), prefix.len() + target_len(&tok, &chunks[0]));
+    assert_eq!(prefilled(&events, 2, 2), target_len(&tok, &chunks[1]));
+    for chunk in 1..=2 {
+        assert!(pos(&events, &format!("generating:{chunk}/2")) < pos(&events, &format!("decoding:{chunk}/2")), "{events:?}");
+    }
+    assert_eq!(events.iter().filter(|e| e.as_str() == "done").count(), 1, "{events:?}");
+    assert!(out.samples.iter().all(|s| s.is_finite()));
+}
+
+/// A chunk continued from the shared prefix (prefix prefilled once, cache
+/// rewound, target prefilled) codes like a one-shot prompt: greedy codes
+/// agree on at least 99 of the first 100 frames; the first divergence is
+/// printed.
+#[test]
+fn prefix_reuse_matches_a_one_shot_prompt() {
+    let (Some(path), Some(tokenizer), Ok(device)) = (model_path(), tokenizer_path(), Device::new_metal(0)) else { return };
+    let weights = load(&path, &device, &NullSink).unwrap();
+    let tok = higgs_tts::HiggsTokenizer::load(&tokenizer).unwrap();
+    let chunks = higgs_tts::chunk::split_chunks(&tok, LONG_TEXT, higgs_tts::DEFAULT_CHUNK_TOKENS).unwrap();
+    let voice = voice(&weights, &tok);
+    let params = SampleParams { temperature: 0.0, max_new_tokens: 110, ..SampleParams::default() };
+
+    let out = weights
+        .synthesize_text(
+            &tok,
+            LONG_TEXT,
+            Some(higgs_tts::VoiceRef { codes: &voice, transcript: Some(VOICE_TEXT) }),
+            &params,
+            &CancelFlag::new(),
+            &NullSink,
+        )
+        .unwrap();
+    let n = HiggsConfig::default().n_codebooks;
+    let prompt = higgs_tts::build_prompt(
+        &tok,
+        &chunks[0],
+        higgs_tts::Reference { transcript: Some(VOICE_TEXT), audio_slots: Some(voice.frames + n - 1) },
+    )
+    .unwrap();
+    let one_shot = weights
+        .generate(&prompt, Some(higgs_tts::ReferenceCodes { codes: &voice.codes, frames: voice.frames }), &params, &CancelFlag::new(), &NullSink)
+        .unwrap();
+    let (a, b) = (&out.first_chunk.codes, &one_shot.codes);
+    let frames = a.len().min(b.len()) / n;
+    let same = |f: usize| a[f * n..(f + 1) * n] == b[f * n..(f + 1) * n];
+    let first_divergence = (0..frames).find(|&f| !same(f));
+    let agreed = (0..frames.min(100)).filter(|&f| same(f)).count();
+    eprintln!("prefix reuse: {frames} frames compared, first divergence at {first_divergence:?}, {agreed} of the first {} frames agree", frames.min(100));
+    assert!(agreed >= 99, "{agreed} of the first 100 frames agree with the one-shot prompt");
+}
+
+/// A single chunk runs as one plain prompt: the prefill covers all of it
+/// and the stages run once, ending in a single `Done`.
+#[test]
+fn a_single_chunk_runs_as_one_prompt() {
+    let (Some(path), Some(tokenizer)) = (model_path(), tokenizer_path()) else { return };
+    let weights = load(&path, &Device::Cpu, &NullSink).unwrap();
+    let tok = higgs_tts::HiggsTokenizer::load(&tokenizer).unwrap();
+    assert_eq!(higgs_tts::chunk::split_chunks(&tok, VOICE_TEXT, higgs_tts::DEFAULT_CHUNK_TOKENS).unwrap().len(), 1);
+
+    let params = SampleParams { temperature: 0.0, max_new_tokens: 16, ..SampleParams::default() };
+    let sink = RecSink::default();
+    weights
+        .synthesize_text(&tok, VOICE_TEXT, None, &params, &CancelFlag::new(), &sink)
+        .unwrap();
+    let events = sink.0.lock().unwrap().clone();
+    assert_eq!(events[0], format!("prefill:1/1:{}", tok.encode(VOICE_TEXT).unwrap().len() + 3), "{events:?}");
+    assert_eq!(events[1], "decoding:1/1", "{events:?}");
+    assert!(events.iter().any(|e| e == "decoding:1/1"), "{events:?}");
+    assert_eq!(events.iter().filter(|e| e.as_str() == "done").count(), 1, "{events:?}");
+    assert_eq!(events.last().unwrap(), "done");
 }
 
 struct CancelOnGenerating {
@@ -252,8 +411,9 @@ impl tts_common::ProgressSink for CancelOnGenerating {
     }
 }
 
-/// Cancelling while a chunk generates returns within a second, with the
-/// CPU decode of the previous chunk stopped and its result dropped.
+/// Cancelling while a chunk generates returns long before the in-flight
+/// CPU decode of the previous chunk would end, with that decode stopped and
+/// its result dropped.
 #[test]
 fn cancelling_during_generation_stops_the_cpu_decode() {
     let (Some(path), Some(tokenizer), Ok(device)) = (model_path(), tokenizer_path(), Device::new_metal(0)) else { return };
@@ -267,5 +427,7 @@ fn cancelling_during_generation_stops_the_cpu_decode() {
     assert!(err.to_string().contains("cancelled"), "{err}");
     let waited = sink.at.lock().unwrap().unwrap().elapsed();
     eprintln!("cancelled during chunk 2: returned after {waited:.2?}");
-    assert!(waited < std::time::Duration::from_secs(1), "cancellation took {waited:?}");
+    // Chunk 1's decode alone needs ~5 s; beside the other tests' decodes a
+    // residual unit runs several times slower than the ~0.3 s it takes alone.
+    assert!(waited < std::time::Duration::from_secs(3), "cancellation took {waited:?}");
 }
